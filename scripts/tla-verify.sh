@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+# TLA+ verification with everystate (100% native, ZERO Java): the ledger/halt
+# model (incl. the v35 settlement-proceeds composition), the Settlement model
+# (v39 direct-leg + v35 fallback behind the overhead-cover gate, sibling-wait
+# and confirmed-jobs finalization, actualization plan gate/residual/negative
+# flag, dyadic chunk conservation), PositionsRisk (multi-pool x
+# multi-position caps/exposure/cooldown/EXIT precedence), Proposals (queue
+# transitions/expiry/replace/queue-full/structural gates/mode application),
+# ProposalConsumption (3-valued consumed marker + pendingVerification hold),
+# TxLanding (processed provisional, durable errors, proven expiry, refusal
+# isolation), DailyDrawdownLatch (recovery-only resolution, unknown SOL hold,
+# resolve/arm exclusivity),
+# Cooldown (OOR escalation, fee-density band, breaker/kill-switch horizon
+# merge, cooldown ENTER-only blocking, failed-ledger-read ENTER gate,
+# failed existing-cooldown-read arm deferral),
+# SystemOneBudget (atomic check+reserve and local-refusal rollback),
+# SettlementLedger (failed ledger read creates no orphan job), the
+# EXIT/HOLD/ROTATE policy model,
+# the RPC retry/circuit-breaker model, the TA-exhaustion gate model (incl.
+# the minimum-hold-floor control), the tx-history backfill watermark model,
+# the anchor-relative redistribution (Reshape) model, the stale-position-read
+# guard (StaleRead, incl. mark-provenance peak/accrual/launch gates and
+# forced-exit liveness) model, the mark-independent W15 fast-EXIT
+# (depeg/drain/session/timebox/fee-IL) precedence model, the runner
+# dip-entry lifecycle (fill evidence +
+# net-bleed/chase-up/relist gates), the launch stale out-of-range no-fee
+# exit (enabled + OOR duration + fresh measured datapi dust fees + priority),
+# the Jupiter Swap V2 quote→verify→compare→fallback
+# state machine, the marketplace copy-signal v2 + config pack model, the
+# paper-only Raydium/Orca/DLMM Pro lanes, the Raydium CLMM live seam, and Venue
+# — each with the negative control that proves the model still detects the
+# defect it was written for. (Also called by scripts/verify.sh and CI.)
+#
+# everystate is a lockfile-pinned devDependency; the launcher ships a native
+# binary for each supported platform, so no JDK or mutable jar download is
+# involved. Every .cfg under native/tla/ MUST be registered and executed here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT="$(pwd)"
+TLA_DIR="$ROOT/native/tla"
+EVERYSTATE="$ROOT/node_modules/.bin/everystate"
+EXECUTED_CFGS=()
+
+if [ ! -x "$EVERYSTATE" ]; then
+  echo "FAIL: everystate not found at $EVERYSTATE (run: bun install)"
+  exit 1
+fi
+
+# Per-config wall-clock bound (seconds; override with TLA_PER_CONFIG_TIMEOUT_S
+# for a slow box or a state-heavy config). A config that exceeds it fails by
+# name instead of hanging the whole gate forever.
+TLA_PER_CONFIG_TIMEOUT_S="${TLA_PER_CONFIG_TIMEOUT_S:-120}"
+case "$TLA_PER_CONFIG_TIMEOUT_S" in
+  ''|*[!0-9]*)
+    echo "FAIL: TLA_PER_CONFIG_TIMEOUT_S must be a positive integer (got: $TLA_PER_CONFIG_TIMEOUT_S)"
+    exit 1
+    ;;
+esac
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_CMD=(timeout "$TLA_PER_CONFIG_TIMEOUT_S")
+else
+  TIMEOUT_CMD=()
+fi
+
+# Registry preflight (fail fast, before any config runs): every .cfg on disk
+# must be registered exactly once in this script, and every .tla spec must
+# have at least one must-pass and one must-fail registration — a spec with
+# only passes proves nothing, and a spec with only fails never proves the
+# fixed model holds. The end-of-run check below re-verifies EXECUTED_CFGS.
+SCRIPT_PATH="$ROOT/scripts/tla-verify.sh"
+ACTUAL_PRE="$(cd "$TLA_DIR" && ls -1 *.cfg | LC_ALL=C sort)"
+REGISTERED_PRE="$(sed -nE 's/^run_must_(pass|fail)[[:space:]]+[^[:space:]]+[[:space:]]+([A-Za-z0-9_]+\.cfg).*/\2/p' "$SCRIPT_PATH" | LC_ALL=C sort)"
+if [ "$ACTUAL_PRE" != "$REGISTERED_PRE" ]; then
+  echo "FAIL: native/tla/ configs and scripts/tla-verify.sh registrations differ (preflight)"
+  echo "--- on disk ---"
+  printf '%s\n' "$ACTUAL_PRE"
+  echo "--- registered ---"
+  printf '%s\n' "$REGISTERED_PRE"
+  exit 1
+fi
+REGISTERED_COUNT="$(printf '%s\n' "$REGISTERED_PRE" | grep -c . || true)"
+UNIQUE_COUNT="$(printf '%s\n' "$REGISTERED_PRE" | LC_ALL=C sort -u | grep -c . || true)"
+if [ "$REGISTERED_COUNT" != "$UNIQUE_COUNT" ]; then
+  echo "FAIL: duplicate config registrations in scripts/tla-verify.sh"
+  printf '%s\n' "$REGISTERED_PRE" | LC_ALL=C sort | uniq -d
+  exit 1
+fi
+for spec_path in "$TLA_DIR"/*.tla; do
+  spec_name="$(basename "$spec_path")"
+  pass_n="$(grep -c "^run_must_pass $spec_name " "$SCRIPT_PATH" || true)"
+  fail_n="$(grep -c "^run_must_fail $spec_name " "$SCRIPT_PATH" || true)"
+  if [ "$pass_n" -lt 1 ] || [ "$fail_n" -lt 1 ]; then
+    echo "FAIL: $spec_name needs >=1 must-pass and >=1 must-fail registration (pass=$pass_n fail=$fail_n)"
+    exit 1
+  fi
+done
+echo "== TLA+ registry preflight ok: $REGISTERED_COUNT configs, every spec has pass+fail =="
+
+# Predictable shared /tmp paths let another local user plant a symlink that a
+# more-privileged verifier would follow and truncate.
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+run_must_pass() {
+  local spec="$1" cfg="$2" label="$3"
+  EXECUTED_CFGS+=("$cfg")
+  local log="$WORK/${cfg%.cfg}-pass.log"
+  echo "== TLA+ $label (must pass) =="
+  set +e
+  (cd "$TLA_DIR" && "${TIMEOUT_CMD[@]}" "$EVERYSTATE" -config "$cfg" "$spec" > "$log" 2>&1)
+  local rc=$?
+  set -e
+  if [ "$rc" -eq 124 ]; then
+    echo "FAIL: $label timed out after ${TLA_PER_CONFIG_TIMEOUT_S}s (per-config timeout TLA_PER_CONFIG_TIMEOUT_S)"
+    tail -n 30 "$log"
+    exit 1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "FAIL: $label violated an invariant or liveness property"
+    tail -n 30 "$log"
+    exit 1
+  fi
+  echo "ok: $label holds"
+}
+
+run_must_fail() {
+  local spec="$1" cfg="$2" label="$3" invariant="$4"
+  EXECUTED_CFGS+=("$cfg")
+  local log="$WORK/${cfg%.cfg}-fail.log"
+  echo "== TLA+ $label (must fail) =="
+  set +e
+  (cd "$TLA_DIR" && "${TIMEOUT_CMD[@]}" "$EVERYSTATE" -config "$cfg" "$spec" > "$log" 2>&1)
+  local rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    echo "FAIL: $label passed — the model cannot detect the regression it was written for"
+    exit 1
+  fi
+  if [ "$rc" -eq 124 ]; then
+    echo "FAIL: $label timed out after ${TLA_PER_CONFIG_TIMEOUT_S}s (per-config timeout TLA_PER_CONFIG_TIMEOUT_S)"
+    tail -n 30 "$log"
+    exit 1
+  fi
+  if [ "$rc" -ne 12 ]; then
+    echo "FAIL: $label failed for the wrong reason (exit $rc)"
+    tail -n 30 "$log"
+    exit 1
+  fi
+  # everystate halts at the FIRST violated invariant (exit 12), so the log
+  # holds exactly one violation line: the first-found one. It must name the
+  # expected invariant. Defects are constructed to violate only their target
+  # invariant; if another invariant were found first, this check fails and
+  # the control is proving the wrong thing. (This does not prove the buggy
+  # model violates no other invariant in unexplored states — everystate
+  # stopped at the first counterexample.)
+  local violations
+  violations="$(grep -cE 'Invariant [A-Za-z0-9_]+ is violated' "$log" || true)"
+  if [ "$violations" -ne 1 ]; then
+    echo "FAIL: $label reported $violations violation lines (expected exactly 1 first-found: $invariant)"
+    grep -E 'Invariant [A-Za-z0-9_]+ is violated' "$log" || true
+    exit 1
+  fi
+  if ! grep -qE "Invariant $invariant is violated" "$log"; then
+    echo "FAIL: $label did not violate $invariant"
+    tail -n 30 "$log"
+    exit 1
+  fi
+  echo "ok: $label first-violates $invariant"
+}
+
+run_must_pass Ledger.tla LedgerFixed.cfg "LedgerFixed (accounting identities + rolling halt/override)"
+run_must_fail Ledger.tla LedgerBuggy.cfg "buggy ledger" HaltImpliesLoss
+run_must_fail Ledger.tla LedgerOverheadBuggy.cfg "buggy overhead ledger" LedgerMatchesTruePnl
+run_must_pass Ledger.tla LedgerSettlementFixed.cfg "LedgerSettlementFixed (v35 settlement composition)"
+run_must_fail Ledger.tla LedgerSettlementBuggy.cfg "buggy settlement composition" SettledMatchesComponents
+
+run_must_pass Policy.tla PolicyFixed.cfg "PolicyFixed (safety precedence, no positive-carry exit, rotation gating)"
+run_must_fail Policy.tla PolicyBuggy.cfg "buggy policy" NoEconomicExitOnPositiveCarry
+
+run_must_pass VersionPolicy.tla VersionPolicyFixed.cfg "VersionPolicyFixed (enter-only halt, non-ENTER never blocked, fail-open)"
+run_must_fail VersionPolicy.tla VersionPolicyExitBlockBuggy.cfg "buggy version policy EXIT block" NoNonEnterActionBlocked
+run_must_fail VersionPolicy.tla VersionPolicyFailClosedBuggy.cfg "buggy version policy fail-closed" FailOpenNeverBlocksEnter
+
+run_must_pass JupiterSwapV2.tla JupiterSwapV2Fixed.cfg "JupiterSwapV2Fixed (off/shadow never submit, fee caps, RFQ immutability, fallback)"
+run_must_fail JupiterSwapV2.tla JupiterSwapV2FeeCapBypassBuggy.cfg "buggy jupiter-v2 v1 ComputeBudget fee-cap bypass" SubmittedOnlyWithValidFeeCap
+run_must_fail JupiterSwapV2.tla JupiterSwapV2RfqMutatedBuggy.cfg "buggy jupiter-v2 mutated RFQ bytes" SubmittedOnlyUnmutatedRfq
+
+run_must_pass CopySignalV2AndPack.tla CopySignalV2AndPackFixed.cfg "CopySignalV2AndPackFixed (local EXIT sovereign, cap only scales down, invalid signals fail open, unsafe packs rejected)"
+run_must_fail CopySignalV2AndPack.tla CopySignalV2ExitOverrideBuggy.cfg "buggy copy-signal v2 local-exit override" LocalExitAlwaysSovereign
+run_must_fail CopySignalV2AndPack.tla CopySignalV2CapScaleUpBuggy.cfg "buggy copy-signal v2 cap scale-up" EffectiveCapWithinLocalCap
+run_must_fail CopySignalV2AndPack.tla ConfigPackLiveBypassBuggy.cfg "buggy config pack live bypass" UnsafePackNeverInstalled
+
+run_must_pass TaExhaustion.tla TaExhaustionFixed.cfg "TA-exhaustion fixed losing gate"
+run_must_pass TaExhaustion.tla TaExhaustionWin.cfg "TA-exhaustion profitable liveness"
+run_must_pass TaExhaustion.tla TaExhaustionToxic.cfg "TA-exhaustion profit-only blocks losing close"
+run_must_fail TaExhaustion.tla TaExhaustionBuggy.cfg "buggy TA-exhaustion" NoLossTaClose
+run_must_fail TaExhaustion.tla TaExhaustionHoldBuggy.cfg "buggy TA-exhaustion hold floor" NoImmatureTaClose
+
+run_must_pass Resilience.tla ResilienceFixed.cfg "ResilienceFixed (retry budget, circuit breaker, parked-leg rotation/rejection)"
+run_must_fail Resilience.tla ResilienceBuggy.cfg "buggy resilience local strike" LocalErrorDoesNotStrike
+run_must_fail Resilience.tla ResilienceCapabilityBuggy.cfg "buggy resilience capability strike" CapabilityNeverStrikes
+run_must_fail Resilience.tla ResilienceAuthQuotaBuggy.cfg "buggy resilience auth-quota strike" AuthQuotaNeverStrikes
+run_must_fail Resilience.tla ResilienceParkedCallBuggy.cfg "buggy resilience parked-leg call" ParkedLegNeverCalled
+run_must_fail Resilience.tla ResilienceAllParkedBuggy.cfg "buggy resilience all-parked call" AllParkedRejectsWithoutCall
+run_must_fail Resilience.tla ResilienceTimeoutBuggy.cfg "buggy resilience timeout not retried" TimeoutRetriedWithinBudget
+run_must_fail Resilience.tla ResilienceAuthNoParkBuggy.cfg "buggy resilience auth-quota no park" AuthQuotaTerminalParksLeg
+
+run_must_pass TxHistory.tla TxHistoryFixed.cfg "TxHistoryFixed (backfill watermark safety, idempotent replay)"
+run_must_fail TxHistory.tla TxHistoryBuggy.cfg "buggy tx-history watermark" WatermarkNeverPastFailure
+
+run_must_pass Reshape.tla ReshapeFixed.cfg "ReshapeFixed (anchor-relative redistribution guards)"
+run_must_pass Reshape.tla ReshapeTriggerZero.cfg "ReshapeTriggerZero (trigger 0 disables redistribution)"
+run_must_fail Reshape.tla ReshapeBuggy.cfg "buggy reshape (origin drift)" RedistributeOnlyAtTrigger
+
+run_must_pass StaleRead.tla StaleReadFixed.cfg "StaleReadFixed (stale/forced thresholds, suppression, adds blocked, boot grace, mark-provenance peak/accrual/launch gates, timebox, forced-exit liveness)"
+run_must_fail StaleRead.tla StaleReadBuggy.cfg "buggy stale-read suppression" BlindMarkExitNeverFires
+run_must_fail StaleRead.tla StaleReadBootBuggy.cfg "buggy stale-read boot grace" BootGraceAnchorsAtFirstFailure
+run_must_fail StaleRead.tla StaleReadAddBuggy.cfg "buggy stale-read adds blocked" NoStaleAdds
+run_must_fail StaleRead.tla StaleReadPeakBuggy.cfg "buggy stale-read equity peak on unknown mark" UnknownMarkNeverRaisesPeak
+run_must_fail StaleRead.tla StaleReadAccrualBuggy.cfg "buggy stale-read fee accrual on unknown mark" StaleNeverAccrues
+run_must_fail StaleRead.tla StaleReadLaunchTpBuggy.cfg "buggy stale-read launch TP on unknown mark" LaunchTpNeverOnUnknownMark
+run_must_fail StaleRead.tla StaleReadLaunchDrawdownBuggy.cfg "buggy stale-read launch drawdown on stale/unknown mark" LaunchDrawdownNeverOnUnknownMark
+run_must_fail StaleRead.tla StaleReadTimeboxBuggy.cfg "buggy stale-read timebox suppression" TimeboxNeverSuppressedWhileStale
+run_must_fail StaleRead.tla StaleReadForcedBuggy.cfg "buggy stale-read forced-exit block" NoForcedExitBlocked
+
+run_must_pass W15FastExit.tla W15FastExitFixed.cfg "W15FastExitFixed (mark-independent depeg/drain/session/timebox/fee-IL exits fire under stale/hostile gates, EXIT always approved)"
+run_must_fail W15FastExit.tla W15FastExitSuppWhileStaleBuggy.cfg "buggy W15 fast-exit suppressed while stale" MarkIndependentExitNeverSuppressed
+run_must_fail W15FastExit.tla W15FastExitGateBlockBuggy.cfg "buggy W15 fast-exit blocked by ENTER-only gates/cooldown" MarkIndependentExitNeverSuppressed
+
+run_must_pass FeeDecayExit.tla FeeDecayExitFixed.cfg "FeeDecayExitFixed (normal lane + measured fees + min age + positive peak + strict decay + hold-bias suppression + capital precedence)"
+run_must_fail FeeDecayExit.tla FeeDecayExitDisabledBuggy.cfg "buggy fee-decay disabled gate" FeeDecayRequiresEnabled
+run_must_fail FeeDecayExit.tla FeeDecayExitUnmeasuredBuggy.cfg "buggy fee-decay unmeasured fees" FeeDecayRequiresMeasured
+run_must_fail FeeDecayExit.tla FeeDecayExitLaneBuggy.cfg "buggy fee-decay launch/hot lane" FeeDecayNormalLaneOnly
+run_must_fail FeeDecayExit.tla FeeDecayExitPeakBuggy.cfg "buggy fee-decay zero peak" FeeDecayRequiresPositivePeak
+run_must_fail FeeDecayExit.tla FeeDecayExitMinAgeBuggy.cfg "buggy fee-decay premature min-age" FeeDecayRespectsMinAge
+run_must_fail FeeDecayExit.tla FeeDecayExitDecayBuggy.cfg "buggy fee-decay non-decayed fees" FeeDecayImpliesDecayed
+run_must_fail FeeDecayExit.tla FeeDecayExitHoldBiasBuggy.cfg "buggy fee-decay hold-bias suppression" FeeDecayHoldBiasSuppressed
+run_must_fail FeeDecayExit.tla FeeDecayExitPriorityBuggy.cfg "buggy fee-decay capital precedence" FeeDecayNeverPreemptsCapital
+
+run_must_pass LaunchStaleNoFee.tla LaunchStaleNoFeeFixed.cfg "LaunchStaleNoFeeFixed (enabled, OOR duration, fresh measured dust fees, priority)"
+run_must_fail LaunchStaleNoFee.tla LaunchStaleNoFeeDisabledBuggy.cfg "buggy stale-no-fee disabled gate" StaleNoFeeRequiresEnabled
+run_must_fail LaunchStaleNoFee.tla LaunchStaleNoFeeInRangeBuggy.cfg "buggy stale-no-fee in-range fire" StaleNoFeeRequiresOutOfRange
+run_must_fail LaunchStaleNoFee.tla LaunchStaleNoFeeMinDurationBuggy.cfg "buggy stale-no-fee within grace" StaleNoFeeRespectsMinOorDuration
+run_must_fail LaunchStaleNoFee.tla LaunchStaleNoFeeUnmeasuredBuggy.cfg "buggy stale-no-fee unmeasured fees" StaleNoFeeRequiresMeasuredFees
+run_must_fail LaunchStaleNoFee.tla LaunchStaleNoFeeStaleStateBuggy.cfg "buggy stale-no-fee stale state" StaleNoFeeRequiresFreshState
+run_must_fail LaunchStaleNoFee.tla LaunchStaleNoFeeHealthyFeesBuggy.cfg "buggy stale-no-fee healthy fees" StaleNoFeeImpliesDustFees
+run_must_fail LaunchStaleNoFee.tla LaunchStaleNoFeePriorityBuggy.cfg "buggy stale-no-fee priority preempt" StaleNoFeeYieldsToHigherPriority
+
+run_must_pass RaydiumPaper.tla RaydiumPaperFixed.cfg "RaydiumPaperFixed (paper-only gate, slots/signed-realized cash book, exit precedence)"
+run_must_pass RaydiumPaper.tla RaydiumPaperGateOff.cfg "RaydiumPaperGateOff (live PAPER_TRADING=false runs no lane transitions)"
+run_must_pass RaydiumPaper.tla RaydiumPaperDisabled.cfg "RaydiumPaperDisabled (RAYDIUM_PAPER_ENABLED=false runs no lane transitions)"
+run_must_fail RaydiumPaper.tla RaydiumPaperBuggy.cfg "buggy raydium-paper clamp-losses cash" AvailableCashMatchesSignedBook
+run_must_fail RaydiumPaper.tla RaydiumPaperOmitCostsBuggy.cfg "buggy raydium-paper omit-close-costs" RealizedMatchesIdentity
+run_must_fail RaydiumPaper.tla RaydiumPaperGateBuggy.cfg "buggy raydium-paper gate bypass" PaperOnlyGate
+run_must_pass OrcaPaper.tla OrcaPaperFixed.cfg "OrcaPaperFixed (paper-only gate, slots/signed-realized cash book, exit precedence)"
+run_must_pass OrcaPaper.tla OrcaPaperGateOff.cfg "OrcaPaperGateOff (live PAPER_TRADING=false runs no lane transitions)"
+run_must_pass OrcaPaper.tla OrcaPaperDisabled.cfg "OrcaPaperDisabled (ORCA_PAPER_ENABLED=false runs no lane transitions)"
+run_must_fail OrcaPaper.tla OrcaPaperBuggy.cfg "buggy orca-paper clamp-losses cash" AvailableCashMatchesSignedBook
+run_must_fail OrcaPaper.tla OrcaPaperOmitCostsBuggy.cfg "buggy orca-paper omit-close-costs" RealizedMatchesIdentity
+run_must_fail OrcaPaper.tla OrcaPaperGateBuggy.cfg "buggy orca-paper gate bypass" PaperOnlyGate
+run_must_pass DlmmProPaper.tla DlmmProPaperFixed.cfg "DlmmProPaperFixed (fail-closed access, close-failure blocks entry, reset generation guards stale refresh)"
+run_must_fail DlmmProPaper.tla DlmmProPaperAccessBuggy.cfg "buggy dlmm-pro-paper access bypass" NoUnsafeEntry
+run_must_fail DlmmProPaper.tla DlmmProPaperCloseFailBuggy.cfg "buggy dlmm-pro-paper failed-close entry" FailedCloseBlocksEntry
+run_must_fail DlmmProPaper.tla DlmmProPaperResetRaceBuggy.cfg "buggy dlmm-pro-paper reset race resurrection" NoStaleResurrection
+run_must_pass RaydiumLive.tla RaydiumLiveFixed.cfg "RaydiumLiveFixed (live gate all preconditions, decrease-then-close, priced booking)"
+run_must_pass RaydiumLive.tla RaydiumLiveUnpricedFixed.cfg "RaydiumLiveUnpricedFixed (gate open but unpriced: realized never books)"
+run_must_fail RaydiumLive.tla RaydiumLiveGateBuggy.cfg "buggy raydium-live gate bypass" NoActionWithoutGate
+run_must_fail RaydiumLive.tla RaydiumLiveCloseBuggy.cfg "buggy raydium-live close-before-decrease" CloseOnlyAfterDecrease
+run_must_fail RaydiumLive.tla RaydiumLiveUnpricedBuggy.cfg "buggy raydium-live unpriced booking" RealizedOnlyWhenPriced
+run_must_pass Venue.tla VenueFixed.cfg "VenueFixed (embedded-fee no double count + locked/partial exit not closed)"
+run_must_pass Venue.tla VenueClaimableFixed.cfg "VenueClaimableFixed (claimable-fee mode credits claimed + accrued fees)"
+run_must_fail Venue.tla VenueEmbeddedFeeBuggy.cfg "buggy embedded-fee accounting" EmbeddedFeeNoDoubleCount
+run_must_fail Venue.tla VenuePartialCloseBuggy.cfg "buggy locked/partial exit" ClosedOnlyAfterCleanExit
+
+run_must_pass Settlement.tla SettlementFixed.cfg "SettlementFixed (v39/v35 direct-leg once, overhead-cover gate, sibling wait + confirmed jobs, actualization gate/residual/negative flag, dyadic chunks)"
+run_must_fail Settlement.tla SettlementDoubleCountBuggy.cfg "buggy settlement double-count" SettledCompositionMatches
+run_must_fail Settlement.tla SettlementSiblingBuggy.cfg "buggy settlement premature sibling finalization" NoPrematureFinalization
+run_must_fail Settlement.tla SettlementChunkBuggy.cfg "buggy settlement chunk drift" ChunkConservation
+run_must_fail Settlement.tla SettlementClaimBuggy.cfg "buggy settlement claim race (submit while rival holds lease)" NoSubmitWithoutClaim
+run_must_fail Settlement.tla SettlementPauseBuggy.cfg "buggy settlement pause re-read overwrites unpersisted latch" UnpersistedPauseStaysArmed
+run_must_fail Settlement.tla SettlementUnconfirmedJobBuggy.cfg "buggy settlement unconfirmed-job finalization" FinalizeRequiresConfirmedJobs
+run_must_fail Settlement.tla SettlementOverheadCoverBuggy.cfg "buggy settlement overhead-cover drop" OverheadCoverGate
+run_must_fail Settlement.tla SettlementActualizationDriftBuggy.cfg "buggy settlement actualization residual drift" ActualizationResidualIdentity
+run_must_fail Settlement.tla SettlementActualizationGateBuggy.cfg "buggy settlement actualization gate drop" ActualizationGateRespected
+run_must_fail Settlement.tla SettlementNegativeResidualBuggy.cfg "buggy settlement negative-residual flag suppress" NegativeResidualFlagged
+
+run_must_pass PositionsRisk.tla PositionsRiskFixed.cfg "PositionsRiskFixed (per-pool/global caps, aggregate exposure, EXIT precedence, cooldown, no re-entry)"
+run_must_fail PositionsRisk.tla PositionsRiskPoolCapBuggy.cfg "buggy positions per-pool cap" PoolCountWithinCap
+run_must_fail PositionsRisk.tla PositionsRiskTotalCapBuggy.cfg "buggy positions total-open cap" TotalOpenWithinCap
+run_must_fail PositionsRisk.tla PositionsRiskExposureBuggy.cfg "buggy positions exposure cap" PoolExposureWithinCap
+run_must_fail PositionsRisk.tla PositionsRiskExitGateBuggy.cfg "buggy positions EXIT gate" ExitAlwaysAllowed
+run_must_fail PositionsRisk.tla PositionsRiskRebalanceGateBuggy.cfg "buggy positions REBALANCE gate" EnterOnlyGatesNeverBlockRebalance
+run_must_fail PositionsRisk.tla PositionsRiskCooldownBuggy.cfg "buggy positions cooldown ENTER" CooldownBlocksEnter
+run_must_fail PositionsRisk.tla PositionsRiskReentryBuggy.cfg "buggy positions same-cycle re-entry" NoSameCycleReentry
+
+run_must_pass Proposals.tla ProposalsFixed.cfg "ProposalsFixed (queue transitions/expiry/replace/queue-full, structural gates, mode rule)"
+run_must_fail Proposals.tla ProposalsStaleApproveBuggy.cfg "buggy proposals stale approve" StaleProposalNeverApproved
+run_must_fail Proposals.tla ProposalsReplaceApprovedBuggy.cfg "buggy proposals replace approved" ApprovedProposalNeverReplaced
+run_must_fail Proposals.tla ProposalsQueueFullBuggy.cfg "buggy proposals queue overflow" QueueFullRejectsInsert
+run_must_fail Proposals.tla ProposalsExitDowngradeBuggy.cfg "buggy proposals EXIT downgrade" ExitNeverDowngraded
+run_must_fail Proposals.tla ProposalsNonEnterPromotionBuggy.cfg "buggy proposals non-ENTER promotion" NonEnterNeverPromoted
+run_must_fail Proposals.tla ProposalsAutonomousApplyBuggy.cfg "buggy proposals autonomous apply" AutonomousNeverApplies
+
+run_must_pass ProposalConsumption.tla ProposalConsumptionFixed.cfg "ProposalConsumptionFixed (3-valued marker, fail-closed unknown read, marker-write failure blocks re-dispatch)"
+run_must_fail ProposalConsumption.tla ProposalConsumptionUnknownBuggy.cfg "buggy proposal unknown-marker replay" AtMostOnceExecution
+run_must_fail ProposalConsumption.tla ProposalConsumptionMarkerWriteBuggy.cfg "buggy proposal ignored marker-write failure" AtMostOnceExecution
+
+run_must_pass TxLanding.tla TxLandingFixed.cfg "TxLandingFixed (processed provisional, durable errors, proven expiry, already-processed evidence, refusal isolation)"
+run_must_fail TxLanding.tla TxLandingProcessedErrorBuggy.cfg "buggy tx-landing processed-error terminal" NoDuplicateSubmitAfterProvisionalError
+run_must_fail TxLanding.tla TxLandingRefusalBuggy.cfg "buggy tx-landing refusal fallback" RefusalWithholdsReadPool
+run_must_fail TxLanding.tla TxLandingPostExpiryReadBuggy.cfg "buggy tx-landing expiry without post-expiry read" ExpiredOnlyWhenProvenNonExecution
+
+run_must_pass DailyDrawdownLatch.tla DailyDrawdownLatchFixed.cfg "DailyDrawdownLatchFixed (recovery-only resolution, unknown SOL hold, resolve/arm exclusivity)"
+run_must_fail DailyDrawdownLatch.tla DailyDrawdownLatchRolloverBuggy.cfg "buggy drawdown rollover resolve" ResolvedImpliesRecovered
+
+run_must_pass Cooldown.tla CooldownFixed.cfg "CooldownFixed (OOR escalation, density band, OOR count preserved, max horizon merge, ENTER-only block)"
+run_must_fail Cooldown.tla CooldownOorEscalationBuggy.cfg "buggy cooldown OOR escalation" OorEscalationEscalates
+run_must_fail Cooldown.tla CooldownLowYieldResetBuggy.cfg "buggy cooldown low-yield OOR reset" LowYieldPreservesOorCount
+run_must_fail Cooldown.tla CooldownDensityBandBuggy.cfg "buggy cooldown density band" FeeDensityBandMonotone
+run_must_fail Cooldown.tla CooldownHorizonBuggy.cfg "buggy cooldown horizon merge" HorizonMergeIsMax
+run_must_fail Cooldown.tla CooldownExitHorizonBuggy.cfg "buggy cooldown exit horizon replace" HorizonMergeIsMax
+run_must_fail Cooldown.tla CooldownEnterBuggy.cfg "buggy cooldown ENTER block" CooldownBlocksEnter
+run_must_fail Cooldown.tla CooldownExitBuggy.cfg "buggy cooldown EXIT block" CooldownNeverBlocksExit
+run_must_pass Cooldown.tla CooldownLedgerFixed.cfg "CooldownLedgerFixed (failed closed-ledger read blocks ENTER, EXIT independent)"
+run_must_fail Cooldown.tla CooldownLedgerBuggy.cfg "buggy cooldown ledger read fallback" UnreadableLedgerBlocksEnter
+run_must_pass Cooldown.tla CooldownReadFailFixed.cfg "CooldownReadFailFixed (failed existing-cooldown read defers arms, horizon never shrinks)"
+run_must_fail Cooldown.tla CooldownReadFailBuggy.cfg "buggy cooldown arm on read error" ArmNeverShrinksOnReadError
+
+run_must_pass SystemOneBudget.tla SystemOneBudgetFixed.cfg "SystemOneBudgetFixed (atomic check+reserve, local-refusal rollback)"
+run_must_fail SystemOneBudget.tla SystemOneBudgetBuggy.cfg "buggy System One split check/reserve" BudgetCapRespected
+
+run_must_pass SettlementLedger.tla SettlementLedgerFixed.cfg "SettlementLedgerFixed (failed ledger read creates no orphan job, readable empty ledger permits)"
+run_must_fail SettlementLedger.tla SettlementLedgerBuggy.cfg "buggy settlement ledger fallback" NoJobOnUnreadableLedger
+
+run_must_pass NetBleed.tla NetBleedFixed.cfg "NetBleedFixed (in-range, genuine observation, known strictly-negative signed net)"
+run_must_pass NetBleed.tla NetBleedWin.cfg "NetBleedWin (genuine in-range negative-carry runner eventually closes)"
+run_must_fail NetBleed.tla NetBleedGraceOnlyBuggy.cfg "buggy net-bleed grace-only above-range kill" NetBleedRequiresInRange
+run_must_fail NetBleed.tla NetBleedNoGraceBuggy.cfg "buggy net-bleed no observation/grace" NetBleedNeedsObservation
+run_must_fail NetBleed.tla NetBleedClampZeroBuggy.cfg "buggy net-bleed clamped-zero floor" NetBleedImpliesNegativeNet
+run_must_fail NetBleed.tla NetBleedUnknownVotesBuggy.cfg "buggy net-bleed unknown inputs vote" NetBleedUnknownQuiet
+
+run_must_pass RunnerDipLifecycle.tla RunnerDipLifecycleFixed.cfg "RunnerDipLifecycleFixed (dip fill evidence, net-bleed/chase-up/relist gates)"
+run_must_fail RunnerDipLifecycle.tla DipNetBleedUnfilledBuggy.cfg "buggy dip net-bleed unfilled" UnfilledNeverFeeExited
+run_must_fail RunnerDipLifecycle.tla DipChaseFilledBuggy.cfg "buggy dip chase-up filled" ChaseUpOnlyProvablyUnfilled
+run_must_fail RunnerDipLifecycle.tla DipRelistUnfilledBuggy.cfg "buggy dip relist unfilled" RelistOnlyFilled
+
+run_must_pass RwaMarketHours.tla RwaMarketHoursFixed.cfg "RwaMarketHoursFixed (closed RWA blocks ENTER + exits open positions, mark-independent)"
+run_must_pass RwaMarketHours.tla RwaMarketHoursOpenFixed.cfg "RwaMarketHoursOpenFixed (open US session allows ENTER, no EXIT)"
+run_must_fail RwaMarketHours.tla RwaMarketHoursIgnoreEnterBuggy.cfg "buggy rwa guard ignores closed-session ENTER block" ClosedRwaBlocksEnter
+run_must_fail RwaMarketHours.tla RwaMarketHoursExitWithoutOpenBuggy.cfg "buggy rwa guard exits without an open position" ExitRequiresOpenPosition
+run_must_fail RwaMarketHours.tla RwaMarketHoursBlockWhenOpenBuggy.cfg "buggy rwa guard blocks open-session ENTER" OpenSessionNeverBlocks
+
+# Registry completeness (executed set): every .cfg under native/tla/ must
+# have been registered and executed above. The preflight at the top already
+# checks the registrations statically; this re-checks what actually ran. An
+# unregistered config would silently drop a model or a negative control.
+ACTUAL_CFGS="$(cd "$TLA_DIR" && ls -1 *.cfg | LC_ALL=C sort)"
+REGISTERED_CFGS="$(printf '%s\n' "${EXECUTED_CFGS[@]}" | LC_ALL=C sort)"
+if [ "$ACTUAL_CFGS" != "$REGISTERED_CFGS" ]; then
+  echo "FAIL: native/tla/ configs and scripts/tla-verify.sh registrations differ"
+  echo "--- on disk ---"
+  printf '%s\n' "$ACTUAL_CFGS"
+  echo "--- registered ---"
+  printf '%s\n' "$REGISTERED_CFGS"
+  exit 1
+fi
+echo "== TLA+ registry complete: ${#EXECUTED_CFGS[@]} configs executed, 0 Java =="

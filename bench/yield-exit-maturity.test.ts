@@ -1,0 +1,271 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+/** Economic-exit maturity gate (forensics-driven): the fee/IL and
+ * yield-regression EXITs must not fire before fees can accrue — the paper
+ * forensics showed 33-minute median holds exiting at a loss on temporary IL
+ * that reversed, arming cooldowns that starved the ENTER lane. Capital-
+ * protection exits stay age-free. */
+import { describe, expect, it } from "vitest";
+import { Effect } from "effect";
+import { program } from "../engine/program.js";
+import {
+  makeTestLayer,
+  makeAdapter,
+  makeDatapiStats,
+  asOwner,
+  runProgramCycle,
+} from "./helpers.js";
+import { makePool, makePosition } from "./helpers.js";
+import { AuditService, DbService } from "../engine/services.js";
+import type { AppConfig } from "../engine/config-service.js";
+
+const POOL = "MaturityPool1111111111111111111111111111111111111";
+const POS_ID = "maturity-pos";
+
+interface DecisionRow {
+  action: string;
+  reasoning: string;
+  confidence: number;
+  executed: boolean;
+}
+
+function makeConfigOverrides(opts: { minYieldExitAgeMs?: number }): Partial<AppConfig> {
+  let overrides: Partial<AppConfig> = {
+    paperTrading: false,
+    scanIntervalMs: 300,
+    watchlistPools: [POOL],
+  };
+  if (opts.minYieldExitAgeMs !== undefined) {
+    overrides = { ...overrides, minYieldExitAgeMs: opts.minYieldExitAgeMs };
+  }
+  return overrides;
+}
+
+function makeLayer(opts: { positionAgeMs: number; minYieldExitAgeMs?: number }) {
+  return makeTestLayer({
+    adapter: makeAdapter(
+      { [POOL]: makePool({ address: POOL, tvlUsd: 100_000, fees24hUsd: 300 }) },
+      {
+        getAllWalletPositions: () =>
+          Effect.succeed([
+            { positionPubKey: POS_ID, poolAddress: POOL, lowerBinId: 4990, upperBinId: 5010 },
+          ]),
+      },
+    ),
+    configOverrides: makeConfigOverrides(opts),
+    datapi: {
+      getPoolData: () => Effect.succeed(makeDatapiStats({ address: POOL, fees24hUsd: 300 })),
+    },
+  });
+}
+
+async function runCycle(
+  opts: { positionAgeMs: number; minYieldExitAgeMs?: number },
+  done: (decisions: ReadonlyArray<DecisionRow>) => boolean = (decisions) => decisions.length > 0,
+) {
+  const layer = makeLayer(opts);
+  const test = Effect.gen(function* () {
+    const db = yield* DbService;
+    // Seed a previous snapshot at a far price AND an established window: the
+    // fee/IL estimate uses the price-drift path (previous 100 -> current 150
+    // = 50% move), producing a large estimated IL and a fee/IL ratio well
+    // below 0.5 with fees at $1. The seed sits 2h back so the window spans
+    // past MIN_FEE_WINDOW_SPAN_MS (1h) — a 5-min seed would fall through to
+    // the stable binStep proxy and the ratio would pin high, never exiting.
+    yield* db.saveSnapshot({
+      poolAddress: POOL,
+      timestamp: Date.now() - 7_200_000,
+      activeBinId: 4900,
+      tvlUsd: 100_000,
+      volume24hUsd: 30_000,
+      fees24hUsd: 300,
+      apr: 30,
+      currentPrice: 100,
+      binStep: 10,
+      tokenXSymbol: "SOL",
+      tokenYSymbol: "USDC",
+      binArray: {
+        lowerBinId: 4980,
+        upperBinId: 5020,
+        bins: [],
+        activeBinId: 5000,
+      },
+    });
+    yield* db.savePosition(
+      makePosition({
+        poolAddress: POOL,
+        positionPubKey: POS_ID,
+        timestamp: Date.now() - opts.positionAgeMs,
+        depositedUsd: 1_000,
+        currentValueUsd: 1_000,
+      }),
+    );
+    // Decision-driven wait: a fixed sleep races the scan loop under parallel
+    // load (the 2026-11-26 flake). `raceFirst` runs the loop against a poller
+    // that resolves as soon as the caller's condition holds, and interrupts
+    // the loop — no leaked fiber, no fixed budget on the happy path.
+    const audit = yield* AuditService;
+    const waitForDecision = Effect.gen(function* () {
+      for (let attempt = 0; attempt < 240; attempt += 1) {
+        const rows = asOwner<ReadonlyArray<DecisionRow>>(yield* audit.getRecentDecisions(200));
+        if (done(rows)) return true;
+        yield* Effect.sleep(50);
+      }
+      return true;
+    });
+    // `program` may finish after a single cycle, so this race is a WAIT, not
+    // the result source: whichever arm ends first, the audit trail below is
+    // the single source of truth.
+    yield* Effect.raceFirst(program, waitForDecision);
+    const decisions = yield* audit.getRecentDecisions(200);
+    return asOwner<ReadonlyArray<DecisionRow>>(decisions);
+  });
+  // SAFETY: This test fixture is constructed to satisfy the asserted service/domain contract and is exercised by the surrounding test.
+  return (await Effect.runPromise(
+    asOwner<Effect.Effect<ReadonlyArray<DecisionRow>, Error, never>>(Effect.provide(test, layer)),
+  )) as ReadonlyArray<DecisionRow>;
+}
+describe("economic-exit maturity gate", () => {
+  it("an immature position (33-min hold, fee/IL < 0.5) does NOT exit", async () => {
+    const decisions = await runCycle({ positionAgeMs: 33 * 60_000 });
+    const feeIlExit = decisions.find((d) => d.reasoning.includes("Fee/IL ratio"));
+    expect(feeIlExit, "fee/IL exit must not fire before fees can accrue").toBeUndefined();
+  }, 15_000);
+
+  it("a mature position (13h hold) with fee/IL < 0.5 DOES exit", async () => {
+    const decisions = await runCycle({ positionAgeMs: 13 * 3_600_000 }, (rows) =>
+      rows.some((d) => d.reasoning.includes("Fee/IL ratio")),
+    );
+    const feeIlExit = decisions.find((d) => d.reasoning.includes("Fee/IL ratio"));
+    expect(feeIlExit, "a mature low-yield position should exit").toBeDefined();
+    expect(feeIlExit?.confidence).toBe(0.75);
+    expect(feeIlExit?.reasoning.startsWith("[fee-il]")).toBe(true);
+  }, 15_000);
+
+  it("a config override can keep the gate open (minYieldExitAgeMs=0)", async () => {
+    const decisions = await runCycle({ positionAgeMs: 60_000, minYieldExitAgeMs: 0 }, (rows) =>
+      rows.some((d) => d.reasoning.includes("Fee/IL ratio")),
+    );
+    const feeIlExit = decisions.find((d) => d.reasoning.includes("Fee/IL ratio"));
+    expect(feeIlExit, "explicitly zero age floor restores legacy behavior").toBeDefined();
+  }, 15_000);
+
+  it("capital-protection exits stay age-free (trailing stop fires on an immature position)", async () => {
+    // Immature position WITH a real 33% drawdown (peak 1500 vs 1000): the
+    // trailing stop must fire despite the age gate — capital protection is
+    // never delayed by MIN_YIELD_EXIT_AGE_MS.
+    const layer = makeTestLayer({
+      adapter: makeAdapter(
+        { [POOL]: makePool({ address: POOL, tvlUsd: 100_000, fees24hUsd: 300 }) },
+        {
+          getAllWalletPositions: () =>
+            Effect.succeed([
+              { positionPubKey: POS_ID, poolAddress: POOL, lowerBinId: 4990, upperBinId: 5010 },
+            ]),
+        },
+      ),
+      configOverrides: {
+        paperTrading: false,
+        scanIntervalMs: 300,
+        watchlistPools: [POOL],
+        trailingStopConfirmCycles: 2,
+      },
+      datapi: {
+        getPoolData: () => Effect.succeed(makeDatapiStats({ address: POOL, fees24hUsd: 300 })),
+      },
+    });
+    const test = Effect.gen(function* () {
+      const db = yield* DbService;
+      yield* db.saveSnapshot({
+        poolAddress: POOL,
+        timestamp: Date.now() - 300_000,
+        activeBinId: 4900,
+        tvlUsd: 100_000,
+        volume24hUsd: 30_000,
+        fees24hUsd: 300,
+        apr: 30,
+        currentPrice: 100,
+        binStep: 10,
+        tokenXSymbol: "SOL",
+        tokenYSymbol: "USDC",
+        binArray: { lowerBinId: 4980, upperBinId: 5020, bins: [], activeBinId: 5000 },
+      });
+      yield* db.savePosition(
+        makePosition({
+          poolAddress: POOL,
+          positionPubKey: POS_ID,
+          timestamp: Date.now() - 60_000, // immature
+          depositedUsd: 1_000,
+          currentValueUsd: 1_000,
+          highestValueUsd: 1_500, // 33% drawdown
+        }),
+      );
+      yield* runProgramCycle(program, { cycles: 2, fallbackMs: 6_000 }); // wait for the second confirm cycle
+      const audit = yield* AuditService;
+      const decisions = yield* audit.getRecentDecisions(200);
+      return asOwner<ReadonlyArray<DecisionRow>>(decisions);
+    });
+    // SAFETY: This test fixture is constructed to satisfy the asserted service/domain contract and is exercised by the surrounding test.
+    const decisions = (await Effect.runPromise(
+      asOwner<Effect.Effect<ReadonlyArray<DecisionRow>, Error, never>>(Effect.provide(test, layer)),
+    )) as ReadonlyArray<DecisionRow>;
+    const trailing = decisions.find((d) => d.reasoning.includes("[trailing-stop]"));
+    expect(
+      trailing,
+      "trailing stop must fire on an immature position — capital protection is age-free",
+    ).toBeDefined();
+    // And the fee/IL exit still does NOT fire immature.
+    const feeIlExit = decisions.find((d) => d.reasoning.includes("Fee/IL ratio"));
+    expect(feeIlExit).toBeUndefined();
+  }, 30_000);
+
+  it("position-loss-cap EXIT fires age-free when mark PnL breaches the floor", async () => {
+    const layer = makeTestLayer({
+      adapter: makeAdapter(
+        { [POOL]: makePool({ address: POOL, tvlUsd: 100_000, fees24hUsd: 300 }) },
+        {
+          getAllWalletPositions: () =>
+            Effect.succeed([
+              { positionPubKey: POS_ID, poolAddress: POOL, lowerBinId: 4990, upperBinId: 5010 },
+            ]),
+          // Live mark after refresh — keep the −50% drawdown the loss cap needs.
+          getPositionValueUsd: () => Effect.succeed(50),
+        },
+      ),
+      configOverrides: {
+        paperTrading: false,
+        scanIntervalMs: 300,
+        watchlistPools: [POOL],
+        maxPositionLossPct: 0.35,
+        trailingStopConfirmCycles: 99,
+      },
+      datapi: {
+        getPoolData: () => Effect.succeed(makeDatapiStats({ address: POOL, fees24hUsd: 300 })),
+      },
+    });
+    const test = Effect.gen(function* () {
+      const db = yield* DbService;
+      yield* db.savePosition(
+        makePosition({
+          poolAddress: POOL,
+          positionPubKey: POS_ID,
+          timestamp: Date.now() - 60_000,
+          depositedUsd: 100,
+          currentValueUsd: 50,
+          highestValueUsd: 50,
+          cumulativeFeesClaimedUsd: 0,
+        }),
+      );
+      yield* runProgramCycle(program, { fallbackMs: 2_500 });
+      const audit = yield* AuditService;
+      return yield* audit.getRecentDecisions(200);
+    });
+    // SAFETY: This test fixture is constructed to satisfy the asserted service/domain contract and is exercised by the surrounding test.
+    const decisions = (await Effect.runPromise(
+      asOwner<Effect.Effect<ReadonlyArray<DecisionRow>, Error, never>>(Effect.provide(test, layer)),
+    )) as ReadonlyArray<DecisionRow>;
+    const lossCap = decisions.find((d) => d.reasoning.includes("[position-loss-cap]"));
+    expect(lossCap, "left-tail hard stop must fire age-free").toBeDefined();
+    expect(lossCap?.action).toBe("EXIT");
+    expect(lossCap?.confidence).toBe(1);
+  }, 15_000);
+});

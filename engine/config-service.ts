@@ -1,0 +1,894 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { Config, ConfigProvider, Context, Effect, Layer } from "effect";
+import { ConfigError } from "./errors.js";
+import { loadKeystoreSecretKeyBase58 } from "./wallet-keystore.js";
+import type { AgentProposalMode, AutonomousTokenMode } from "./types.js";
+import { PublicKey } from "@solana/web3.js";
+import { INTENTIONAL_EMPTY_KEYS } from "./config-toml.js";
+import { KNOWN_CONFIG_KEYS, isEnvOnlyConfigKey, staticConfigDefaultFor } from "./config/fields.js";
+export {
+  KNOWN_CONFIG_KEYS,
+  SECRET_KEYS,
+  configKeyEditDistance,
+  suggestConfigKey,
+} from "./config/fields.js";
+// ─── Pure config leaves (move-only extraction)
+import { recordConfigWarning } from "./config/warnings.js";
+import {
+  parseConfigBoolean,
+  LEGACY_CONFIG_KEY_MAP,
+  CAPITAL_TIER_SIZING,
+  resolveCapitalTier,
+} from "./config/parse.js";
+// Public config surface re-exported from the extracted leaves.
+export { configWarnings, clearConfigWarnings } from "./config/warnings.js";
+export {
+  parseConfigBoolean,
+  AUTONOMOUS_TOKEN_CONFIG_DEFAULTS,
+  PUBLIC_SOLANA_RPC_URL,
+  PUBLICNODE_SOLANA_RPC_URL,
+  POCKET_SOLANA_RPC_URL,
+  DEFAULT_TX_HISTORY_RPC_MIN_INTERVAL_MS,
+  isKeylessPublicRpcUrl,
+  isSolanaLabsPublicRpcUrl,
+  resolveRpcFallbackUrl,
+  resolveTxHistoryRpcUrl,
+  resolveTxHistoryRpcFallbackUrl,
+  parseRpcPoolUrls,
+  normalizeHeliusUrl,
+  normalizeHeliusUrlList,
+  CAPITAL_TIER_VALUES,
+  LEGACY_CONFIG_KEY_MAP,
+  mapLegacyConfigValue,
+  CURRENT_CONFIG_VERSION,
+  MIN_AUTO_MIGRATE_VERSION,
+  CONFIG_MIGRATION_STEPS,
+  CONFIG_VERSION_MARKER,
+  detectConfigVersion,
+  isBreakingMigrationPath,
+  capAdvisoryTimeoutMs,
+  parsePctList,
+  CAPITAL_TIER_SIZING_KEYS,
+  resolveCapitalTier,
+  capitalTierSizingValue,
+  type FeeDestination,
+  type EntrySizingMode,
+  type HeliusUrlNormalization,
+  type CapitalTier,
+  type LegacyConfigKeyMap,
+  type LegacyConfigValueMap,
+  type ConfigMigrationStep,
+} from "./config/parse.js";
+export type { ConfigWarning } from "./config/warnings.js";
+
+import { parseCopySignalV2PublicKeyList } from "./copy-signal-v2.js";
+import { applyDbConfigOverrides, DB_CONFIG_KEYS, readDbConfigOverrides } from "./db-config.js";
+
+export { INTENTIONAL_EMPTY_KEYS };
+import {
+  defaultSystemOneModelForProvider,
+  normalizeSystemOneProvider,
+} from "./systemone-models.js";
+import {
+  parseSystemOneDailyBudgetUsd,
+  SYSTEMONE_DEFAULT_DAILY_BUDGET_USD,
+  SYSTEMONE_MAX_DAILY_BUDGET_USD,
+} from "./systemone-contract.js";
+import { resolveSystemOneTarget } from "./systemone-service.js";
+import type { AppConfig } from "./config/types.js";
+import { ConfigService } from "./contracts/core.js";
+export { ConfigService } from "./contracts/core.js";
+import type { ConfigLoadHelpers, SystemOneSettings } from "./config/load-helpers.js";
+import { loadCoreRpcSection } from "./config/sections/core-rpc.js";
+import { loadIntegrationsSection } from "./config/sections/integrations.js";
+import { loadStrategySection } from "./config/sections/strategy.js";
+import { loadMarketScanSection } from "./config/sections/market-scan.js";
+import { loadLaunchVenuesSection } from "./config/sections/launch-venues.js";
+import { loadStorageAndLanesSection } from "./config/sections/storage-and-lanes.js";
+
+export type { AppConfig } from "./config/types.js";
+export { ENV_ONLY_KEYS, isEnvOnlyConfigKey } from "./config/fields.js";
+
+/**
+ * Strict input validation for SIGHUP reloads. Startup keeps the documented
+ * warn-and-fallback behavior (a bad value must never stop the daemon from
+ * booting); an accepted reload must instead reject invalid input whole and
+ * leave the last-known-good snapshot active, because a committed fallback
+ * silently replaces a value the operator is actively editing.
+ */
+const StrictConfigValidation = Context.Reference<boolean>("prism/StrictConfigValidation", {
+  defaultValue: () => false,
+});
+
+/**
+ * Effective environment record the loader uses for source-presence checks and
+ * DB precedence. Startup defaults to the live `process.env`; a reload provides
+ * the record rebuilt from its own layers, so a value ADDED to (or REMOVED from)
+ * `.env`/`config.toml` is judged on the reloaded stack instead of the boot
+ * snapshot.
+ */
+const ConfigEffectiveEnv = Context.Reference<Readonly<Record<string, string | undefined>>>(
+  "prism/ConfigEffectiveEnv",
+  { defaultValue: () => process.env },
+);
+
+// ─── Migration substrate (prism config migrate) ─────────────────────────────
+// Plain-data exports the CLI migration consumes: every env var this module
+// reads, proven renames, and a per-key classification. KNOWN_CONFIG_KEYS is
+// mechanically extracted from the Config.*/validated* call sites below
+// (sorted, deduped) — regenerate it from those call sites, never by hand.
+
+/** Old key → canonical key for keys renamed by the v0.4.0 System One
+ *  redesign (Jev → System One/Clef-2, computed from the loader call-site
+ *  diff). Deleted keys (JEV_BASE_URL, JEV_MODEL, the TYPESAFE keys, and the
+ *  AGENT transport keys) have no successor: they are absent from
+ *  KNOWN_CONFIG_KEYS, so migration quarantines them instead of carrying them. */
+
+export type ConfigKeyMigrationClass =
+  | "secret-env"
+  | "tuning-toml"
+  | "db-settable"
+  | "drop-default-equal"
+  | "unknown";
+
+/** Migration routing: env-only names (see fields.ts) plus every *_PATH
+ *  filesystem target stay in `.env` when an operator migrates a legacy
+ *  layout. The *_PATH rule is migration-only — generic path tunables
+ *  remain config.toml-admissible at runtime. */
+function isEnvOnlyMigrationKey(name: string): boolean {
+  return isEnvOnlyConfigKey(name) || name.endsWith("_PATH");
+}
+
+/**
+ * Classify one legacy key for migration. "drop-default-equal" is never
+ * returned here — the CLI decides that by comparing the value against
+ * configDefaultFor(name). Order: legacy alias resolves first; unknown keys
+ * are reported, never carried; secret/env-only known keys stay in .env even
+ * when they look DB-settable; DB_CONFIG_KEYS members are db-settable; the
+ * remaining known strategy knobs belong in config.toml.
+ */
+export function classifyConfigKeyForMigration(name: string): ConfigKeyMigrationClass {
+  const canonical = LEGACY_CONFIG_KEY_MAP[name] ?? name;
+  if (!KNOWN_CONFIG_KEYS.includes(canonical)) return "unknown";
+  if (isEnvOnlyMigrationKey(canonical)) return "secret-env";
+  if (DB_CONFIG_KEYS.some((spec) => spec.envKey === canonical)) return "db-settable";
+  return "tuning-toml";
+}
+
+/**
+ * The code default for an env key, as a string, for drop-default-equal
+ * comparison during migration. Sources, in order: DB_CONFIG_KEYS spec
+ * defaults, the declarative static defaults in `config/fields.ts`, and
+ * fallbacks registered by the validated* helpers once loadConfig has run.
+ * Returns undefined (never a guess) when no default is evidenced for the key.
+ */
+export function configDefaultFor(name: string): string | undefined {
+  const canonical = LEGACY_CONFIG_KEY_MAP[name] ?? name;
+  const spec = DB_CONFIG_KEYS.find((s) => s.envKey === canonical);
+  if (spec?.default !== undefined) return String(spec.default);
+  const explicit = staticConfigDefaultFor(canonical);
+  if (explicit !== undefined) return explicit;
+  return registeredConfigDefaults.get(canonical);
+}
+
+// ─── Versioned config migration ─────────────────────────────────────────────
+
+/** Config-file layout version written by setup/postinstall/migrate. */
+
+/** Fallbacks registered by validated* helpers as loadConfig runs — backs
+ *  configDefaultFor() for keys without a DB_CONFIG_KEYS spec default. */
+const registeredConfigDefaults = new Map<string, string>();
+
+function registerConfigDefault(name: string, applied: string): void {
+  registeredConfigDefaults.set(name, applied);
+}
+
+function rejectInvalidConfigInput(name: string, raw: string, fallback: string): void {
+  throw new ConfigError({
+    message:
+      `Invalid ${name} value "${raw}" in the reloaded configuration. ` +
+      `Expected a valid value (the startup fallback would be "${fallback}"); ` +
+      "the reload was rejected and the last-known-good configuration kept.",
+    issues: [{ path: name, message: `Invalid value "${raw}"` }],
+  });
+}
+
+/**
+ * Warning channel for a value the loader had to override. In strict (reload)
+ * mode the same finding REJECTS the reload instead, so a committed fallback can
+ * never masquerade as the operator's value.
+ */
+function warnOrRejectConfigValue(
+  strict: boolean,
+  name: string,
+  raw: string,
+  applied: string,
+): void {
+  if (strict) rejectInvalidConfigInput(name, raw, applied);
+  recordConfigWarning(name, raw, applied);
+}
+
+export function validatedNumber(name: string, min: number, fallback: number, max?: number) {
+  registerConfigDefault(name, String(fallback));
+  return Effect.gen(function* () {
+    const strict = yield* StrictConfigValidation;
+    const raw = yield* Config.String(name).pipe(Effect.orElseSucceed(() => ""));
+    const trimmed = raw.trim();
+    if (trimmed === "") return fallback;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) {
+      if (strict) rejectInvalidConfigInput(name, raw, String(fallback));
+      recordConfigWarning(name, raw, String(fallback));
+      return fallback;
+    }
+    if (n < min) {
+      if (strict) rejectInvalidConfigInput(name, raw, String(min));
+      recordConfigWarning(name, raw, String(min));
+      return min;
+    }
+    if (max !== undefined && n > max) {
+      if (strict) rejectInvalidConfigInput(name, raw, String(max));
+      recordConfigWarning(name, raw, String(max));
+      return max;
+    }
+    return n;
+  });
+}
+
+/** System One daily budget: the pure parser is shared with the CLI report and
+ *  the DB sidecar. Negative/invalid keeps the finite default; only `0` is the
+ *  unlimited opt-in. */
+function validatedNonNegativeOrFallback(name: string, fallback: number) {
+  registerConfigDefault(name, String(fallback));
+  return Effect.gen(function* () {
+    const strict = yield* StrictConfigValidation;
+    const raw = yield* Config.String(name).pipe(Effect.orElseSucceed(() => ""));
+    const parsed = parseSystemOneDailyBudgetUsd(raw);
+    if (parsed === null) {
+      if (raw.trim() !== "") {
+        if (strict) rejectInvalidConfigInput(name, raw, String(fallback));
+        recordConfigWarning(name, raw, String(fallback));
+      }
+      return fallback;
+    }
+    if (Number(raw.trim()) > SYSTEMONE_MAX_DAILY_BUDGET_USD) {
+      recordConfigWarning(name, raw, String(SYSTEMONE_MAX_DAILY_BUDGET_USD));
+    }
+    return parsed;
+  });
+}
+
+export function validatedBoolean(name: string, fallback: boolean) {
+  registerConfigDefault(name, String(fallback));
+  return Effect.gen(function* () {
+    const strict = yield* StrictConfigValidation;
+    const raw = yield* Config.String(name).pipe(Effect.orElseSucceed(() => ""));
+    if (raw.trim() === "") return fallback;
+    const parsed = parseConfigBoolean(raw);
+    if (parsed === undefined) {
+      if (strict) rejectInvalidConfigInput(name, raw, String(fallback));
+      recordConfigWarning(name, raw, String(fallback));
+      return fallback;
+    }
+    return parsed;
+  });
+}
+
+/**
+ * AGENT_PROPOSAL_MODE (v0.8.0 legacy-shim cut): `veto` / `suggest` / `full`
+ * were removed in v0.4.0 and silently fell back to `autonomous` — which
+ * inverted the safety posture (a user asking for human approval got no
+ * approval requirement at all). Fail fast with an actionable migration error
+ * instead; `supervised` is the approval-required mode.
+ */
+function loadAgentProposalMode(): Effect.Effect<AgentProposalMode, never, never> {
+  return Config.String("AGENT_PROPOSAL_MODE").pipe(
+    Effect.flatMap((raw) => {
+      const value = raw.trim() === "" ? "autonomous" : raw.trim();
+      if (value === "veto" || value === "suggest" || value === "full") {
+        return Effect.die(
+          new ConfigError({
+            message:
+              `AGENT_PROPOSAL_MODE=${value} was removed in v0.8.0. ` +
+              `Use AGENT_PROPOSAL_MODE=supervised for human-approved proposals, ` +
+              `AGENT_PROPOSAL_MODE=autonomous for deterministic execution only, ` +
+              `or run 'prism config migrate' to rewrite legacy config files.`,
+            issues: [
+              {
+                path: "AGENT_PROPOSAL_MODE",
+                message: `Legacy mode "${value}" is no longer accepted; use "supervised" or "autonomous"`,
+              },
+            ],
+          }),
+        );
+      }
+      if (value === "autonomous" || value === "supervised") {
+        // SAFETY: the literal comparison above proves membership in AgentProposalMode.
+        return Effect.succeed(value as AgentProposalMode);
+      }
+      recordConfigWarning("AGENT_PROPOSAL_MODE", raw, "autonomous");
+      // SAFETY: "autonomous" is a declared AgentProposalMode literal (the documented fallback).
+      return Effect.succeed("autonomous" as AgentProposalMode);
+    }),
+    // SAFETY: "autonomous" is a declared AgentProposalMode literal (the documented fallback).
+    Effect.orElseSucceed(() => "autonomous" as AgentProposalMode),
+  );
+}
+
+export function validatedEnum<T extends string>(
+  name: string,
+  allowed: ReadonlyArray<T>,
+  fallback: T,
+) {
+  registerConfigDefault(name, fallback);
+  return Effect.gen(function* () {
+    const strict = yield* StrictConfigValidation;
+    const raw = yield* Config.String(name).pipe(Effect.orElseSucceed(() => fallback));
+    // SAFETY: the includes() check below establishes membership before use.
+    const candidate = raw as T;
+    if (allowed.includes(candidate)) return candidate;
+    if (raw.trim() !== "") {
+      if (strict) rejectInvalidConfigInput(name, raw, fallback);
+      recordConfigWarning(name, raw, fallback);
+    }
+    return fallback;
+  });
+}
+
+/** Defect when an env value must be a finite number (absent/blank is allowed). */
+function dieIfNonFiniteNumberEnv(name: string, raw: string): Effect.Effect<void> {
+  const trimmed = raw.trim();
+  if (trimmed === "" || Number.isFinite(Number(trimmed))) return Effect.void;
+  return Effect.die(
+    new ConfigError({
+      message: `${name} must be a finite number`,
+      issues: [{ path: name, message: `Expected finite number, got ${raw}` }],
+    }),
+  );
+}
+
+/** Defect when an env value that must be an integer is set to anything else. */
+function dieIfNotIntegerEnv(name: string, raw: string): Effect.Effect<void> {
+  if (raw === "" || Number.isInteger(Number(raw))) {
+    return Effect.void;
+  }
+  return Effect.die(
+    new ConfigError({
+      message: `${name} must be an integer`,
+      issues: [{ path: name, message: `Expected integer, got ${raw}` }],
+    }),
+  );
+}
+
+/** Parse a comma-separated env list of Solana public keys; defect with a
+ *  per-entry issue when any entry fails PublicKey validation. */
+function parsePublicKeyList(raw: string, envName: string): Effect.Effect<Array<string>> {
+  const list = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const invalid = list.filter((candidate) => {
+    try {
+      new PublicKey(candidate);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  if (invalid.length === 0) {
+    return Effect.succeed(list);
+  }
+  return Effect.die(
+    new ConfigError({
+      message: `${envName} contains invalid Solana public keys: ${invalid.join(", ")}`,
+      issues: invalid.map((candidate) => ({
+        path: envName,
+        message: `Invalid public key: ${candidate}`,
+      })),
+    }),
+  );
+}
+
+/** Parse the env-only copy-signal v2 pinned Ed25519 public key list; defect on any invalid entry. */
+function parseCopySignalV2PubkeyList(raw: string, envName: string): Effect.Effect<Array<string>> {
+  const parsed = parseCopySignalV2PublicKeyList(raw);
+  if (parsed.ok) return Effect.succeed([...parsed.publicKeys]);
+  return Effect.die(
+    new ConfigError({
+      message: `${envName} contains an invalid pinned Ed25519 public key: ${parsed.reason}`,
+      issues: [{ path: envName, message: parsed.reason }],
+    }),
+  );
+}
+
+/** Parse the copy-signal v2 feedId binding; empty means unset (v2 rejected fail-closed). */
+function parseCopySignalV2FeedId(raw: string, envName: string): Effect.Effect<string> {
+  const trimmed = raw.trim();
+  if (trimmed === "") return Effect.succeed("");
+  if (/^[A-Za-z0-9._:@-]{1,128}$/.test(trimmed)) return Effect.succeed(trimmed);
+  return Effect.die(
+    new ConfigError({
+      message: `${envName} must be 1-128 chars of [A-Za-z0-9._:@-]`,
+      issues: [{ path: envName, message: `Invalid feed id: ${trimmed}` }],
+    }),
+  );
+}
+
+/** AUTONOMOUS_TOKEN_MODE gate: defect on an unknown mode. */
+function parseAutonomousTokenMode(raw: string): Effect.Effect<AutonomousTokenMode> {
+  switch (raw) {
+    case "off":
+    case "shadow":
+    case "canary":
+    case "live":
+      return Effect.succeed(raw);
+    default:
+      return Effect.die(
+        new ConfigError({
+          message: "AUTONOMOUS_TOKEN_MODE must be one of: off, shadow, canary, live",
+          issues: [{ path: "AUTONOMOUS_TOKEN_MODE", message: `Unknown mode: ${raw}` }],
+        }),
+      );
+  }
+}
+
+/* Test/prod default pairs stay inline (ts-no-tiny-functions: one-use wrappers cost more than they save). */
+/**
+ * WALLET_PRIVATE_KEY (env / .env) takes precedence; otherwise fall back to the local
+ * keystore written by `prism wallet generate|import`, so a generated wallet actually
+ * enables live trading (engine/adapter-service.ts decodes this base58 key).
+ */
+function loadWalletPrivateKey(): Effect.Effect<string> {
+  // Blank counts as absent: setup writes `WALLET_PRIVATE_KEY=` empty, and an
+  // empty value must not shadow a generated keystore wallet.
+  return Config.String("WALLET_PRIVATE_KEY").pipe(
+    Effect.orElseSucceed(() => loadKeystoreSecretKeyBase58() ?? ""),
+    Effect.map((s) => s.trim() || loadKeystoreSecretKeyBase58() || ""),
+  );
+}
+
+/** AGENT_INSTANCE_ID must not be blank; the instance id owns telemetry and errors. */
+function requireAgentInstanceId(raw: string): Effect.Effect<string> {
+  const id = raw.trim();
+  if (id.length > 0) return Effect.succeed(id);
+  return Effect.die(
+    new ConfigError({
+      message: "AGENT_INSTANCE_ID must not be blank",
+      issues: [{ path: "AGENT_INSTANCE_ID", message: "Agent instance ID is required" }],
+    }),
+  );
+}
+
+/**
+ * DB-backed config sidecar (env > DB > defaults): apply persisted overrides
+ * for keys whose env var is UNSET. Fail-open: a missing/unreadable DB leaves
+ * env/defaults untouched. Skipped entirely in test mode so the suite stays
+ * deterministic and DB-free. See engine/db-config.ts.
+ */
+function applyDbOverridesIfPresent(
+  cfg: AppConfig,
+  isTest: boolean,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): AppConfig {
+  if (isTest) return cfg;
+  const dbOverrides = readDbConfigOverrides(cfg.sqliteDbPath);
+  if (dbOverrides.size === 0) return cfg;
+  return applyDbConfigOverrides(
+    cfg,
+    dbOverrides,
+    (name, raw, applied) => recordConfigWarning(name, raw, applied),
+    env,
+  );
+}
+
+function systemOneMissingCredentials(cfg: AppConfig): ReadonlyArray<string> {
+  return resolveSystemOneTarget(cfg, {}).missingCredentials;
+}
+
+/**
+ * Warn against the EFFECTIVE System One target after every override layer
+ * (environment + DB sidecar) has been applied. A DB-only provider selection
+ * must not produce a stale Cloudflare warning, and a DB-only enable must not
+ * skip the warning entirely.
+ */
+export function warnMissingSystemOneCredentials(cfg: AppConfig): void {
+  if (!cfg.systemOneEnabled) return;
+  const missing = systemOneMissingCredentials(cfg);
+  if (missing.length === 0) return;
+  recordConfigWarning(
+    "SYSTEMONE_ENABLED",
+    "true",
+    `skipped (missing credentials: ${missing.join(", ")})`,
+  );
+}
+
+/**
+ * Load the System One shadow-consult settings. Default OFF: shadow-only.
+ * Provider defaults to cloudflare-workers-ai (Clef-2); credentials are
+ * provider-specific and missing ones only warn (fail-open; zero network).
+ * Soft gate default OFF, threshold 0.35 (A-tune→B-validate: PF 3.53 vs 1.74
+ * on split B); warns when enabled outside paper trading.
+ */
+function loadSystemOneSettings(paperTrading: boolean): Effect.Effect<SystemOneSettings> {
+  return Effect.gen(function* () {
+    const systemOneEnabled = yield* validatedBoolean("SYSTEMONE_ENABLED", false);
+    const providerRaw = yield* Config.String("SYSTEMONE_PROVIDER").pipe(
+      Effect.orElseSucceed(() => "cloudflare-workers-ai"),
+    );
+    // Preserve the configured alias (e.g. `ollama`, `openrouter`) until
+    // endpoint resolution: the compat default-URL selector keys off the hint.
+    const systemOneProvider =
+      providerRaw.trim() === "" ? "cloudflare-workers-ai" : providerRaw.trim();
+    const providerProtocol = normalizeSystemOneProvider(systemOneProvider);
+    const modelRaw = yield* Config.String("SYSTEMONE_MODEL").pipe(Effect.orElseSucceed(() => ""));
+    const systemOneModel =
+      modelRaw.trim() === "" ? defaultSystemOneModelForProvider(providerProtocol) : modelRaw.trim();
+    const systemOneBaseUrl = yield* Config.String("SYSTEMONE_BASE_URL").pipe(
+      Effect.orElseSucceed(() => ""),
+    );
+    const systemOneApiKey = yield* Config.String("SYSTEMONE_API_KEY").pipe(
+      Effect.orElseSucceed(() => ""),
+    );
+    const geminiApiKey = yield* Config.String("GEMINI_API_KEY").pipe(
+      Effect.orElseSucceed(() => ""),
+    );
+    const opencodeApiKey = yield* Config.String("OPENCODE_API_KEY").pipe(
+      Effect.orElseSucceed(() => ""),
+    );
+    const opencodeOrgId = yield* Config.String("OPENCODE_ORG_ID").pipe(
+      Effect.orElseSucceed(() => ""),
+    );
+    const cloudflareAccountId = yield* Config.String("CLOUDFLARE_ACCOUNT_ID").pipe(
+      Effect.orElseSucceed(() => ""),
+    );
+    const cloudflareApiToken = yield* Config.String("CLOUDFLARE_API_TOKEN").pipe(
+      Effect.orElseSucceed(() => ""),
+    );
+    const systemOneTimeoutMs = yield* validatedNumber(
+      "SYSTEMONE_TIMEOUT_MS",
+      1_000,
+      10_000,
+      60_000,
+    );
+    const systemOneCacheTtlMs = yield* validatedNumber(
+      "SYSTEMONE_CACHE_TTL_MS",
+      60_000,
+      45 * 60_000,
+      24 * 60 * 60_000,
+    );
+    const systemOneSharedCachePathRaw = yield* Config.String("SYSTEMONE_SHARED_CACHE_PATH").pipe(
+      Effect.orElseSucceed(() => ""),
+    );
+    const systemOneStressHalveEnabled = yield* validatedBoolean(
+      "SYSTEMONE_STRESS_HALVE_ENABLED",
+      false,
+    );
+    const systemOneStressHalveThreshold = yield* validatedNumber(
+      "SYSTEMONE_STRESS_HALVE_THRESHOLD",
+      0,
+      0.35,
+      1,
+    );
+    const systemOneModelsDevEnabled = yield* validatedBoolean("SYSTEMONE_MODELS_DEV_ENABLED", true);
+    const systemOneMaxQuestionsPerCall = yield* validatedNumber(
+      "SYSTEMONE_MAX_QUESTIONS_PER_CALL",
+      0,
+      0,
+      10_000,
+    );
+    const systemOneMaxContextTokens = yield* validatedNumber(
+      "SYSTEMONE_MAX_CONTEXT_TOKENS",
+      0,
+      0,
+      10_000_000,
+    );
+    const systemOneMaxCallsPerHour = yield* validatedNumber(
+      "SYSTEMONE_MAX_CALLS_PER_HOUR",
+      1,
+      120,
+      10_000,
+    );
+    const systemOneDailyBudgetUsd = yield* validatedNonNegativeOrFallback(
+      "SYSTEMONE_DAILY_BUDGET_USD",
+      SYSTEMONE_DEFAULT_DAILY_BUDGET_USD,
+    );
+    const trimmedAccountId = cloudflareAccountId.trim();
+    const trimmedToken = cloudflareApiToken.trim();
+    const trimmedApiKey = systemOneApiKey.trim();
+    const trimmedGeminiKey = geminiApiKey.trim();
+    const trimmedOpencodeApiKey = opencodeApiKey.trim();
+    const trimmedOpencodeOrgId = opencodeOrgId.trim();
+    if (systemOneStressHalveEnabled && !paperTrading) {
+      recordConfigWarning(
+        "SYSTEMONE_STRESS_HALVE_ENABLED",
+        "true",
+        "ignored (paper-only soft gate; live mode never halves)",
+      );
+    }
+    return {
+      systemOneEnabled,
+      systemOneProvider,
+      systemOneModel,
+      systemOneBaseUrl: systemOneBaseUrl.trim(),
+      systemOneApiKey: trimmedApiKey,
+      geminiApiKey: trimmedGeminiKey,
+      opencodeApiKey: trimmedOpencodeApiKey,
+      opencodeOrgId: trimmedOpencodeOrgId,
+      cloudflareAccountId: trimmedAccountId,
+      cloudflareApiToken: trimmedToken,
+      systemOneTimeoutMs,
+      systemOneCacheTtlMs,
+      systemOneSharedCachePath: systemOneSharedCachePathRaw.trim(),
+      systemOneStressHalveEnabled,
+      systemOneStressHalveThreshold,
+      systemOneModelsDevEnabled,
+      systemOneMaxQuestionsPerCall,
+      systemOneMaxContextTokens,
+      systemOneMaxCallsPerHour,
+      systemOneDailyBudgetUsd,
+    };
+  });
+}
+
+/** Paper-only guard for the SOL deep-bid research lane (dies outside paper). */
+function assertSolBidResearchPaperOnly(
+  solBidResearchEnabled: boolean,
+  paperTrading: boolean,
+): Effect.Effect<void> {
+  if (!solBidResearchEnabled || paperTrading) return Effect.void;
+  return Effect.die(
+    new ConfigError({
+      message:
+        "SOL_BID_RESEARCH_ENABLED is paper-only and requires PAPER_TRADING=true (or disable the research lane)",
+      issues: [
+        {
+          path: "SOL_BID_RESEARCH_ENABLED",
+          message: "Research lane cannot run outside paper trading",
+        },
+      ],
+    }),
+  );
+}
+
+/** Widened band can never be narrower than the default lower band. */
+function resolveSupportRangeExtendedLowerPct(raw: number, defaultLowerPct: number): number {
+  if (raw >= defaultLowerPct) return raw;
+  recordConfigWarning("SUPPORT_RANGE_EXTENDED_LOWER_PCT", String(raw), String(defaultLowerPct));
+  return defaultLowerPct;
+}
+
+/** Paper-only guard for the opt-in support-range lane (dies outside paper). */
+function assertSupportRangePaperOnly(
+  supportRangeEnabled: boolean,
+  paperTrading: boolean,
+): Effect.Effect<void> {
+  if (!supportRangeEnabled || paperTrading) return Effect.void;
+  return Effect.die(
+    new ConfigError({
+      message:
+        "SUPPORT_RANGE_ENABLED is paper-only and requires PAPER_TRADING=true (or disable the support-range lane)",
+      issues: [
+        {
+          path: "SUPPORT_RANGE_ENABLED",
+          message: "Support-range lane cannot run outside paper trading",
+        },
+      ],
+    }),
+  );
+}
+
+/** Paper-only guard for the Shadow Hedge attribution overlay (dies outside paper). */
+function assertHedgeShadowPaperOnly(
+  hedgeShadowEnabled: boolean,
+  paperTrading: boolean,
+): Effect.Effect<void> {
+  if (!hedgeShadowEnabled || paperTrading) return Effect.void;
+  return Effect.die(
+    new ConfigError({
+      message:
+        "HEDGE_SHADOW_ENABLED is paper-only and requires PAPER_TRADING=true (or disable the shadow hedge overlay)",
+      issues: [
+        {
+          path: "HEDGE_SHADOW_ENABLED",
+          message: "Shadow hedge attribution cannot run outside paper trading",
+        },
+      ],
+    }),
+  );
+}
+
+/** Unified paper-only guard for the venue paper lanes (dies outside paper). */
+function assertVenuePaperLanePaperOnly(
+  envKey: string,
+  enabled: boolean,
+  paperTrading: boolean,
+): Effect.Effect<void> {
+  if (!enabled || paperTrading) return Effect.void;
+  return Effect.die(
+    new ConfigError({
+      message: `${envKey} is paper-only and requires PAPER_TRADING=true (or disable the paper lane)`,
+      issues: [
+        {
+          path: envKey,
+          message: "Paper-only venue lane cannot run outside paper trading",
+        },
+      ],
+    }),
+  );
+}
+
+function envValueUnset(
+  key: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const raw = env[key];
+  if (raw === undefined) return true;
+  return raw === "" && !INTENTIONAL_EMPTY_KEYS.has(key);
+}
+
+/**
+ * Fill sizing defaults for an opted-in capital tier. Explicit values always
+ * win: only env/`.env`/config.toml-unset keys are derived (DB rows are applied
+ * afterwards, so a DB override still beats the tier). Manual = identity.
+ */
+// oxlint-disable-next-line complexity -- one branch per tiered sizing key.
+export function applyCapitalTierDefaults(
+  cfg: AppConfig,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): AppConfig {
+  const configuredTier = cfg.capitalTier ?? "manual";
+  const tier = resolveCapitalTier(configuredTier, cfg.paperTrading, cfg.paperPortfolioUsd);
+  if (tier === "manual") return cfg;
+  if (configuredTier === "auto" && !cfg.paperTrading) {
+    recordConfigWarning(
+      "CAPITAL_TIER",
+      "auto",
+      "standard (live auto has no equity at load; set micro/standard/large explicitly)",
+    );
+  }
+  const sizing = CAPITAL_TIER_SIZING[tier];
+  const next: AppConfig = { ...cfg };
+  if (envValueUnset("MAX_ENTRY_SIZE_USD", env)) {
+    Object.assign(next, { maxEntrySizeUsd: sizing.maxEntrySizeUsd });
+  }
+  if (envValueUnset("ENTRY_SIZE_FLOOR_USD", env)) {
+    Object.assign(next, { entrySizeFloorUsd: sizing.entrySizeFloorUsd });
+  }
+  if (envValueUnset("MIN_ENTRY_SIZE_USD", env)) {
+    Object.assign(next, { minEntrySizeUsd: sizing.minEntrySizeUsd });
+  }
+  if (envValueUnset("MAX_OPEN_POSITIONS", env)) {
+    Object.assign(next, { maxOpenPositions: sizing.maxOpenPositions });
+  }
+  if (envValueUnset("MAX_POSITIONS_PER_POOL", env)) {
+    Object.assign(next, { maxPositionsPerPool: sizing.maxPositionsPerPool });
+  }
+  if (envValueUnset("MAX_PER_POOL_ALLOCATION_PCT", env)) {
+    Object.assign(next, { maxPerPoolAllocationPct: sizing.maxPerPoolAllocationPct });
+  }
+  return next;
+}
+
+const configLoadHelpers: ConfigLoadHelpers = {
+  registerConfigDefault,
+  validatedNumber,
+  validatedBoolean,
+  validatedEnum,
+  validatedNonNegativeOrFallback,
+  loadAgentProposalMode,
+  dieIfNonFiniteNumberEnv,
+  dieIfNotIntegerEnv,
+  parsePublicKeyList,
+  parseCopySignalV2PubkeyList,
+  parseCopySignalV2FeedId,
+  parseAutonomousTokenMode,
+  loadWalletPrivateKey,
+  requireAgentInstanceId,
+  assertSolBidResearchPaperOnly,
+  assertSupportRangePaperOnly,
+  assertHedgeShadowPaperOnly,
+  resolveSupportRangeExtendedLowerPct,
+  warnOrRejectConfigValue,
+  loadSystemOneSettings,
+};
+
+const loadConfig = Effect.gen(function* () {
+  const env = yield* ConfigEffectiveEnv;
+  const strictReload = yield* StrictConfigValidation;
+  const isTest = env.NODE_ENV === "test" || env.VITEST === "true";
+
+  const core = yield* loadCoreRpcSection(configLoadHelpers, isTest);
+  const integrations = yield* loadIntegrationsSection(configLoadHelpers, core.fields.paperTrading);
+  const strategy = yield* loadStrategySection(
+    configLoadHelpers,
+    core.fields.paperTrading,
+    strictReload,
+  );
+  const marketScan = yield* loadMarketScanSection(configLoadHelpers);
+  const launchVenues = yield* loadLaunchVenuesSection(
+    configLoadHelpers,
+    strictReload,
+    marketScan.bandInputs,
+  );
+  // Unified paper-only config gate for all venue paper lanes: enabling a
+  // paper-only lane outside PAPER_TRADING is refused at config load (same
+  // contract as SOL_BID_RESEARCH_ENABLED / SUPPORT_RANGE_ENABLED /
+  // HEDGE_SHADOW_ENABLED), while runtime gates remain defense-in-depth.
+  for (const [envKey, enabled] of [
+    ["RAYDIUM_PAPER_ENABLED", launchVenues.fields.raydiumPaperEnabled],
+    ["ORCA_PAPER_ENABLED", launchVenues.fields.orcaPaperEnabled],
+    ["DLMM_PRO_PAPER_ENABLED", launchVenues.fields.dlmmProPaperEnabled],
+  ] as const) {
+    yield* assertVenuePaperLanePaperOnly(
+      envKey,
+      enabled === true,
+      core.fields.paperTrading === true,
+    );
+  }
+  const storageAndLanes = yield* loadStorageAndLanesSection(
+    configLoadHelpers,
+    core.watchlistPoolsRaw,
+    core.stablecoinMintsRaw,
+    launchVenues.orcaPaperPoolsRaw,
+  );
+
+  const cfg: AppConfig = {
+    ...core.fields,
+    ...integrations.fields,
+    ...strategy.fields,
+    ...marketScan.fields,
+    ...launchVenues.fields,
+    ...storageAndLanes.fields,
+  };
+
+  // ─── DB-backed config sidecar (env > DB > defaults) ───────────────────────
+  // After env resolution, apply persisted overrides from the SQLite `metadata`
+  // table for keys whose env var is UNSET. Fail-open: a missing/unreadable DB
+  // leaves the env/defaults untouched. Skipped entirely in test mode so the
+  // suite stays deterministic and DB-free. See engine/db-config.ts.
+  const resolved = applyDbOverridesIfPresent(applyCapitalTierDefaults(cfg, env), isTest, env);
+  // Credentials are checked against the EFFECTIVE target (after the sidecar),
+  // so a DB-selected provider is neither falsely warned nor skipped.
+  warnMissingSystemOneCredentials(resolved);
+  return resolved;
+});
+
+// v4's default ConfigProvider snapshots process.env once per process; snapshot
+// lazily at each build (preserveEmptyStrings keeps STABLECOIN_MINTS="" semantics)
+// so vitest stubs / CLI-set env are honored.
+export const ConfigLive: Layer.Layer<ConfigService, never, never> = Layer.effect(
+  ConfigService,
+  Effect.gen(function* () {
+    return yield* loadConfig.pipe(
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        // v4 treats literal "" as a missing env value by default; the engine
+        // contract says empty strings are meaningful (STABLECOIN_MINTS=""
+        // disables the allowlist, CLOUDFLARE_API_TOKEN="" disables System One).
+        ConfigProvider.fromEnv({ preserveEmptyStrings: true }),
+      ),
+      Effect.provideService(StrictConfigValidation, false),
+    );
+  }),
+);
+
+/**
+ * Fresh config resolution for the opt-in SIGHUP reloader. The caller provides
+ * a ConfigProvider, so this stays an Effect (no runPromise-in-Effect).
+ * Startup-compatible (warn-and-fallback) validation with `process.env`
+ * precedence; the strict reload entry point is `reloadConfigSnapshotStrict`.
+ */
+export const reloadConfigSnapshot = loadConfig;
+
+/**
+ * Strict reload resolution: an invalid supplied value REJECTS the reload
+ * instead of committing a startup fallback. `env` is the same reconstructed
+ * record the caller hands the ConfigProvider, so capital-tier defaults and DB
+ * precedence read the reloaded layers — never the boot snapshot.
+ */
+export function reloadConfigSnapshotStrict(env: Readonly<Record<string, string | undefined>>) {
+  return loadConfig.pipe(
+    Effect.provideService(ConfigEffectiveEnv, env),
+    Effect.provideService(StrictConfigValidation, true),
+  );
+}

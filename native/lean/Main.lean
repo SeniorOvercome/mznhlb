@@ -1,0 +1,1499 @@
+import PrismFormal.Kernels
+
+/-!
+# prism-kernels probe CLI
+
+Replaces the former Bend subprocess probes (`bend probe.bend` importing
+kernels.bend). Internal Lean-only helpers (`natCmp`, an Ordering helper used
+by `nudge_thr`, and `main_pin`, exposed as the `main` pin probe) have no
+separate TS counterpart; every TS-backed kernel is dispatched below. One
+native binary, argv in/out:
+
+  prism-kernels <kernel> <args...>
+
+Nat args are decimal strings, Bool args are `true`/`false`. Prints the result
+(`123` or `true`/`false`) on stdout, exit 0. Unknown kernel/arity/arg exits 2.
+Callers (prismd shadow, TS parity harness) treat any failure as "kernel
+unavailable" and fall back natively — same fail-open contract as Bend.
+-/
+
+private def parseNat (s : String) : Option Nat :=
+  if s.isEmpty || !(s.all fun c => c.isDigit) then none else s.toNat?
+
+private def parseBool (s : String) : Option Bool :=
+  match s with
+  | "true" => some true
+  | "false" => some false
+  | _ => none
+
+/-- Signed decimal integer, e.g. "-3" or "12" (rebalanceDirectionOk delta). -/
+private def parseSigned (s : String) : Option Int :=
+  if s.startsWith "-" then
+    let body := (s.drop 1).toString
+    if body.isEmpty || !(body.all fun c => c.isDigit) then
+      none
+    else
+      (parseNat body).map fun n => 0 - Int.ofNat n
+  else
+    (parseNat s).map fun n => Int.ofNat n
+
+private def parseOptNat (s : String) : Option (Option Nat) :=
+  if s == "none" then some none else (parseNat s).map some
+
+private def parseOptSigned (s : String) : Option (Option Int) :=
+  if s == "none" then some none else (parseSigned s).map some
+
+private def renderOptNat : Option Nat → String
+  | none => "none"
+  | some n => toString n
+
+private def renderOptSigned : Option Int → String
+  | none => "none"
+  | some n => toString n
+
+private def renderOptPair : Option (Nat × Nat) → String
+  | none => "none"
+  | some (a, b) => s!"{a}:{b}"
+
+private def renderOptSignedPair : Option (Int × Int) → String
+  | none => "none"
+  | some (a, b) => s!"{a}:{b}"
+
+/-- Proposal execution modes (`AgentProposalMode`): string form used by the probe CLI. -/
+private def parseProposalMode (s : String) : Option ProposalMode :=
+  match s with
+  | "autonomous" => some ProposalMode.autonomous
+  | "supervised" => some ProposalMode.supervised
+  | _ => none
+
+/-- Decision actions (`ActionType`): string form used by the probe CLI. -/
+private def parseAction (s : String) : Option Action :=
+  match s with
+  | "ENTER" => some Action.ENTER
+  | "REBALANCE" => some Action.REBALANCE
+  | "EXIT" => some Action.EXIT
+  | "HOLD" => some Action.HOLD
+  | _ => none
+
+private def parseNatList : List String → Option (List Nat)
+  | [] => some []
+  | a :: rest => do
+      let x ← parseNat a
+      let xs ← parseNatList rest
+      return x :: xs
+
+/-- Alternating `kind flag` TLV entries (Token-2022 extension type + decoded
+payload condition) for the token2022 probes. -/
+private def parseNatPairList : List String → Option (List (Nat × Bool))
+  | [] => some []
+  | a :: b :: rest => do
+      let kind ← parseNat a
+      let flag ← parseBool b
+      let xs ← parseNatPairList rest
+      return (kind, flag) :: xs
+  | _ => none
+
+private def runN1 (f : Nat → Nat) : List String → Option String
+  | [a] => do
+      let x ← parseNat a
+      return toString (f x)
+  | _ => none
+
+private def runN2 (f : Nat → Nat → Nat) : List String → Option String
+  | [a, b] => do
+      let x ← parseNat a
+      let y ← parseNat b
+      return toString (f x y)
+  | _ => none
+
+private def runN3 (f : Nat → Nat → Nat → Nat) : List String → Option String
+  | [a, b, c] => do
+      let x ← parseNat a
+      let y ← parseNat b
+      let z ← parseNat c
+      return toString (f x y z)
+  | _ => none
+
+private def runB2N1 (f : Bool → Bool → Nat → Bool) : List String → Option String
+  | [a, b, c] => do
+      let x ← parseBool a
+      let y ← parseBool b
+      let z ← parseNat c
+      return toString (f x y z)
+  | _ => none
+
+private def runKernel : String → List String → Option String
+  -- Zero-arg band constants + the 300 pin.
+  | "fee_il_lo", [] => some (toString fee_il_lo)
+  | "fee_il_hi", [] => some (toString fee_il_hi)
+  | "auth_lo", [] => some (toString auth_lo)
+  | "auth_hi", [] => some (toString auth_hi)
+  | "util_lo", [] => some (toString util_lo)
+  | "util_hi", [] => some (toString util_hi)
+  | "max_fee_il", [] => some (toString max_fee_il)
+  | "conf_ceiling_fee_milli", [] => some (toString conf_ceiling_fee_milli)
+  | "main", [] => some (toString main_pin)
+  -- Pure-Nat kernels.
+  | "clamp_thr", args => runN3 clamp_thr args
+  | "nudge_thr", [a, b, c, d] => do
+      let cur ← parseNat a
+      let tgt ← parseNat b
+      let num ← parseNat c
+      let den ← parseNat d
+      return toString (nudge_thr cur tgt num den)
+  | "fee_ratio_zero", args => runN1 fee_ratio_zero args
+  | "fee_ratio_nz", args => runN2 fee_ratio_nz args
+  | "fee_ratio", args => runN2 fee_ratio args
+  | "net_withdrawn", args => runN2 net_withdrawn args
+  | "entry_overhead_c", args => runN2 entry_overhead_c args
+  | "min_ticket_blocks", [a, b] => do
+      let size ← parseNat a
+      let minimum ← parseNat b
+      return toString (min_ticket_blocks size minimum)
+  | "exit_impact_blocks", [a, b, c] => do
+      let spot ← parseNat a
+      let quoted ← parseNat b
+      let maxBps ← parseNat c
+      return toString (exit_impact_blocks spot quoted maxBps)
+  | "budget_skips", [a, b, c] => do
+      let budget ← parseNat a
+      let elapsed ← parseNat b
+      let held ← parseBool c
+      return toString (budget_skips budget elapsed held)
+  | "break_even_days", args => runN2 break_even_days args
+  | "break_even_hold_h", args => runN3 break_even_hold_h args
+  | "maturity_gate_capped_s", args => runN2 maturity_gate_capped_s args
+  | "round_div", args => runN2 round_div args
+  | "conf_flat", args => runN1 conf_flat args
+  | "with_hard_floor", args => runN2 with_hard_floor args
+  | "equity_cents", args => runN3 equity_cents args
+  | "equity_peak_c", args => runN2 equity_peak_c args
+  | "drawdown_milli", args => runN2 drawdown_milli args
+  | "pool_admitted", [a, b] => do
+      let x ← parseNat a
+      let y ← parseNat b
+      return toString (pool_admitted x y)
+  | "active_count", args => runN3 active_count args
+  | "ta_hold_ok", [a, b] => do
+      let x ← parseNat a
+      let y ← parseNat b
+      return toString (ta_hold_ok x y)
+  | "ta_rsi_trips", [a, b] => do
+      let x ← parseNat a
+      let y ← parseNat b
+      return toString (ta_rsi_trips x y)
+  | "ta_maturity_rt_h", [a, b, c, d] => do
+      let w ← parseNat a
+      let x ← parseNat b
+      let y ← parseNat c
+      let z ← parseNat d
+      return toString (ta_maturity_rt_h w x y z)
+  | "ta_maturity_dynamic_h", [a, b, c, d] => do
+      let w ← parseNat a
+      let x ← parseNat b
+      let y ← parseNat c
+      let z ← parseNat d
+      return toString (ta_maturity_dynamic_h w x y z)
+  | "yield_regression_fires", [a, b, c] => do
+      let x ← parseNat a
+      let y ← parseNat b
+      let z ← parseNat c
+      return toString (yield_regression_fires x y z)
+  | "lane_cap_allows", [a, b] => do
+      let x ← parseNat a
+      let y ← parseNat b
+      return toString (lane_cap_allows x y)
+  -- Bool-led kernels.
+  | "fee_known", [a] => do
+      let x ← parseBool a
+      return toString (fee_known x)
+  | "enter_blocked", [a, b, c, d] => do
+      let il ← parseBool a
+      let k ← parseBool b
+      let r ← parseNat c
+      let f ← parseNat d
+      return toString (enter_blocked il k r f)
+  | "drift_rejects", [a, b, c] => do
+      let neg ← parseBool a
+      let mag ← parseNat b
+      let fl ← parseNat c
+      return toString (drift_rejects neg mag fl)
+  | "fee_exit_fires", args => runB2N1 fee_exit_fires args
+  | "accrual_allowed", [a, b, c] => do
+      let p ← parseBool a
+      let o ← parseBool b
+      let d ← parseBool c
+      return toString (accrual_allowed p o d)
+  | "ta_exhausted", [a, b, c] => do
+      let x ← parseBool a
+      let y ← parseBool b
+      let z ← parseBool c
+      return toString (ta_exhausted x y z)
+  | "ta_enter_blocked", [a, b, c, d] => do
+      let e ← parseBool a
+      let k ← parseBool b
+      let t ← parseBool c
+      let s ← parseBool d
+      return toString (ta_enter_blocked e k t s)
+  | "rwa_market_hours_blocks_enter", [a, b, c] => do
+      let enabled ← parseBool a
+      let isRwa ← parseBool b
+      let marketOpen ← parseBool c
+      return toString (rwa_market_hours_blocks_enter enabled isRwa marketOpen)
+  | "rwa_market_hours_exits", [a, b, c, d] => do
+      let enabled ← parseBool a
+      let isRwa ← parseBool b
+      let marketOpen ← parseBool c
+      let hasOpen ← parseBool d
+      return toString (rwa_market_hours_exits enabled isRwa marketOpen hasOpen)
+  | "exit_order", [a, b, c] => do
+      let x ← parseBool a
+      let y ← parseBool b
+      let z ← parseBool c
+      return toString (exit_order x y z)
+  | "capital_exit", [a, b] => do
+      let d ← parseBool a
+      let c ← parseNat b
+      return toString (capital_exit d c)
+  | "loss_magnitude_fires", [a, b, c] => do
+      let neg ← parseBool a
+      let mag ← parseNat b
+      let fl ← parseNat c
+      return toString (loss_magnitude_fires neg mag fl)
+  | "dust_exit_fires", [a, b, c] => do
+      let on ← parseBool a
+      let m ← parseNat b
+      let f ← parseNat c
+      return toString (dust_exit_fires on m f)
+  | "halt_armed", [a, b, c] => do
+      let neg ← parseBool a
+      let mag ← parseNat b
+      let thr ← parseNat c
+      return toString (halt_armed neg mag thr)
+  | "ta_known", [a, b, c, d] => do
+      let w ← parseBool a
+      let x ← parseBool b
+      let y ← parseBool c
+      let z ← parseBool d
+      return toString (ta_known w x y z)
+  | "ta_label", [a, b] => do
+      let loss ← parseNat a
+      let k ← parseBool b
+      return toString (ta_label loss k)
+  | "ta_nonnegative", [a, b] => do
+      let k ← parseBool a
+      let loss ← parseNat b
+      return toString (ta_nonnegative k loss)
+  | "ta_pnl_gate", [a, b] => do
+      let known ← parseBool a
+      let loss ← parseNat b
+      return toString (ta_pnl_gate known loss)
+  | "ta_vote", [a, b, c, d] => do
+      let w ← parseBool a
+      let x ← parseBool b
+      let y ← parseBool c
+      let z ← parseBool d
+      return toString (ta_vote w x y z)
+  | "evolve_tgt", [a, b, c, d] => do
+      let cur ← parseNat a
+      let up ← parseBool b
+      let ln ← parseNat c
+      let ld ← parseNat d
+      return toString (evolve_tgt cur up ln ld)
+  | "evolve_thr", [a, b, c, d, e, f, g, h] => do
+      let cur ← parseNat a
+      let up ← parseBool b
+      let ln ← parseNat c
+      let ld ← parseNat d
+      let nn ← parseNat e
+      let nd ← parseNat f
+      let lo ← parseNat g
+      let hi ← parseNat h
+      return toString (evolve_thr cur up ln ld nn nd lo hi)
+  | "maturity_gate_s", [a, b, c] => do
+      let m ← parseNat a
+      let fb ← parseNat b
+      let nz ← parseBool c
+      return toString (maturity_gate_s m fb nz)
+  | "momentum_scaled", [a, b, c, d] => do
+      let neg ← parseBool a
+      let dr ← parseNat b
+      let refN ← parseNat c
+      let w ← parseNat d
+      return toString (momentum_scaled neg dr refN w)
+  | "normal_conf_milli", [a, b, c, d, e] => do
+      let fee ← parseNat a
+      let neg ← parseBool b
+      let dr ← parseNat c
+      let refN ← parseNat d
+      let w ← parseNat e
+      return toString (normal_conf_milli fee neg dr refN w)
+  | "candidate_fee_leg", [a, b, c] => do
+      let k ← parseBool a
+      let r ← parseNat b
+      let m ← parseNat c
+      return toString (candidate_fee_leg k r m)
+  | "candidate_gates", [a, b, c, d, e, f, g, h, i] => do
+      let fk ← parseBool a
+      let rm ← parseNat b
+      let mm ← parseNat c
+      let vk ← parseBool d
+      let am ← parseNat e
+      let bk ← parseBool f
+      let bm ← parseNat g
+      let tvl ← parseNat h
+      let mtvl ← parseNat i
+      return toString (candidate_gates fk rm mm vk am bk bm tvl mtvl)
+  | "known_conf_vol_term", [a, b] => do
+      let k ← parseBool a
+      let m ← parseNat b
+      return toString (known_conf_vol_term k m)
+  | "known_conf_bin_term", [a, b] => do
+      let k ← parseBool a
+      let m ← parseNat b
+      return toString (known_conf_bin_term k m)
+  | "confidence_from_known", [a, b, c, d, e, f, g, h] => do
+      let vk ← parseBool a
+      let am ← parseNat b
+      let bk ← parseBool c
+      let bm ← parseNat d
+      let neg ← parseBool e
+      let dr ← parseNat f
+      let refN ← parseNat g
+      let bst ← parseNat h
+      return toString (confidence_from_known vk am bk bm neg dr refN bst)
+  | "lane_conf", [a, b, c, d, e] => do
+      let meas ← parseBool a
+      let r ← parseNat b
+      let base ← parseNat c
+      let slope ← parseNat d
+      let cap ← parseNat e
+      return toString (lane_conf meas r base slope cap)
+  | "drawdown_below_peak", [a, b, c] => do
+      let above ← parseBool a
+      let hi ← parseNat b
+      let eq ← parseNat c
+      return toString (drawdown_below_peak above hi eq)
+  | "next_breach_count", [a, b] => do
+      let br ← parseBool a
+      let prev ← parseNat b
+      return toString (next_breach_count br prev)
+  | "trailing_fires", [a, b, c, d, e] => do
+      let launch ← parseBool a
+      let dd ← parseNat b
+      let thr ← parseNat c
+      let br ← parseNat d
+      let req ← parseNat e
+      return toString (trailing_fires launch dd thr br req)
+  | "ta_maturity_ge", [a, b, c, d, e, f] => do
+      let cov ← parseBool a
+      let acc ← parseNat b
+      let rt ← parseNat c
+      let age ← parseNat d
+      let fb ← parseNat e
+      let st ← parseNat f
+      return toString (ta_maturity_ge cov acc rt age fb st)
+  | "ta_maturity_h", [a, b, c, d, e, f] => do
+      let on ← parseBool a
+      let acc ← parseNat b
+      let rt ← parseNat c
+      let age ← parseNat d
+      let fb ← parseNat e
+      let st ← parseNat f
+      return toString (ta_maturity_h on acc rt age fb st)
+  | "expected_profit_blocks", [a, b, c, d] => do
+      let meas ← parseBool a
+      let gross ← parseNat b
+      let cost ← parseNat c
+      let mn ← parseNat d
+      return toString (expected_profit_blocks meas gross cost mn)
+  | "volume_auth_fires", [a, b, c] => do
+      let meas ← parseBool a
+      let auth ← parseNat b
+      let thr ← parseNat c
+      return toString (volume_auth_fires meas auth thr)
+  | "volume_auth_fee_rate_ceiling_bps", [a, b, c] => do
+      let hasCfg ← parseBool a
+      let base ← parseNat b
+      let dyn ← parseNat c
+      return toString (volume_auth_fee_rate_ceiling_bps hasCfg base dyn)
+  | "volume_auth_fee_rate_outlier", [a, b, c, d, e] => do
+      let meas ← parseBool a
+      let fee ← parseNat b
+      let hasCfg ← parseBool c
+      let base ← parseNat d
+      let dyn ← parseNat e
+      return toString (volume_auth_fee_rate_outlier meas fee hasCfg base dyn)
+  | "fee_decay_peak", [a, b, c] => do
+      let prev ← parseNat a
+      let cur ← parseNat b
+      let measured ← parseBool c
+      return toString (fee_decay_peak prev cur measured)
+  | "fee_decay_fires", [a, b, c, d, e, f, g, h, i, j] => do
+      let enabled ← parseBool a
+      let normalLane ← parseBool b
+      let measured ← parseBool c
+      let holdBias ← parseBool d
+      let inRangeNonUnderwater ← parseBool e
+      let ageMs ← parseNat f
+      let minAgeMs ← parseNat g
+      let peakCents ← parseNat h
+      let currentCents ← parseNat i
+      let decayBps ← parseNat j
+      return
+        toString
+          (fee_decay_fires enabled normalLane measured holdBias inRangeNonUnderwater ageMs
+            minAgeMs peakCents currentCents decayBps)
+  | "launch_stale_no_fee_fires", [a, b, c, d, e, f, g] => do
+      let outOfRange ← parseBool a
+      let feesFresh ← parseBool b
+      let feesKnown ← parseBool c
+      let oorMs ← parseNat d
+      let nowMs ← parseNat e
+      let staleExitMinutes ← parseNat f
+      let feeCents ← parseNat g
+      return
+        toString
+          (launch_stale_no_fee_fires outOfRange feesFresh feesKnown oorMs nowMs
+            staleExitMinutes feeCents)
+  | "pool_score_penalty_bps", [a, b, c, d, e, f, g, h, i, j, k] => do
+      let depthKnown ← parseBool a
+      let depth ← parseNat b
+      let turn ← parseNat c
+      let fee ← parseNat d
+      let ceil ← parseNat e
+      let meas ← parseBool f
+      let ageKnown ← parseBool g
+      let ageH ← parseNat h
+      let snaps ← parseBool i
+      let validSnaps ← parseNat j
+      let vol ← parseNat k
+      return toString (pool_score_penalty_bps depthKnown depth turn fee ceil meas ageKnown ageH snaps validSnaps vol)
+  | "pool_score_final", [a, b] => do
+      let weighted ← parseNat a
+      let penalty ← parseNat b
+      return toString (pool_score_final weighted penalty)
+  -- AX-O: runner admission + risk halt/count/allocation gates.
+  | "signed_ge", [a, b, c, d] => do
+      let an ← parseBool a
+      let am ← parseNat b
+      let bn ← parseBool c
+      let bm ← parseNat d
+      return toString (signed_ge an am bn bm)
+  | "net_bleed_in_range", [a, b, c] => do
+      let active ← parseSigned a
+      let lower ← parseSigned b
+      let upper ← parseSigned c
+      return toString (net_bleed_in_range active lower upper)
+  | "net_bleed_signed_negative", [a, b, c] => do
+      let gross ← parseNat a
+      let harvest ← parseNat b
+      let churn ← parseNat c
+      return toString (net_bleed_signed_negative gross harvest churn)
+  | "net_bleed_fires", [a, b, c, d, e, f, g] => do
+      let candidate ← parseBool a
+      let measured ← parseBool b
+      let inRange ← parseBool c
+      let obsOk ← parseBool d
+      let tirPos ← parseBool e
+      let inputsKnown ← parseBool f
+      let signedNeg ← parseBool g
+      return
+        toString
+          (net_bleed_fires candidate measured inRange obsOk tirPos inputsKnown signedNeg)
+  | "falling_knife_blocks", [a, b, c, d, e, f] => do
+      let driftKnown ← parseBool a
+      let hasNonMajor ← parseBool b
+      let changeKnown ← parseBool c
+      let changeNeg ← parseBool d
+      let changeMag ← parseNat e
+      let floorMag ← parseNat f
+      return toString
+        (falling_knife_blocks driftKnown hasNonMajor changeKnown changeNeg changeMag floorMag)
+  | "runner_admitted", [a, b, c, d, e, f, g, h, i, j, k] => do
+      let en ← parseBool a
+      let adm ← parseBool b
+      let dm ← parseBool c
+      let apr ← parseNat d
+      let fl ← parseNat e
+      let dk ← parseBool f
+      let dn ← parseBool g
+      let dmag ← parseNat h
+      let fn ← parseBool i
+      let fmag ← parseNat j
+      let knife ← parseBool k
+      return toString (runner_admitted en adm dm apr fl dk dn dmag fn fmag knife)
+  | "halt_blocks_enter", [a, b] => do
+      let ie ← parseBool a
+      let ha ← parseBool b
+      return toString (halt_blocks_enter ie ha)
+  | "pool_count_blocks_enter", [a, b, c, d] => do
+      let ie ← parseBool a
+      let pp ← parseBool b
+      let oip ← parseNat c
+      let mx ← parseNat d
+      return toString (pool_count_blocks_enter ie pp oip mx)
+  | "alloc_headroom_c", [a, b] => do
+      let cap ← parseNat a
+      let exp ← parseNat b
+      return toString (alloc_headroom_c cap exp)
+  | "alloc_approved_c", [a, b, c, d, e, f, g, h] => do
+      let pc ← parseNat a
+      let mp ← parseNat b
+      let to ← parseNat c
+      let mo ← parseNat d
+      let fin ← parseBool e
+      let prop ← parseNat f
+      let cap ← parseNat g
+      let exp ← parseNat h
+      return toString (alloc_approved_c pc mp to mo fin prop cap exp)
+  | "alloc_adjusted_c", [a, b, c, d, e, f, g, h] => do
+      let pc ← parseNat a
+      let mp ← parseNat b
+      let to ← parseNat c
+      let mo ← parseNat d
+      let fin ← parseBool e
+      let prop ← parseNat f
+      let cap ← parseNat g
+      let exp ← parseNat h
+      return toString (alloc_adjusted_c pc mp to mo fin prop cap exp)
+  -- AX-P: risk gate 6 position-size verdict.
+  | "size_gate_c", [a, b, c, d, e, f] => do
+      let ap ← parseBool a
+      let fin ← parseBool b
+      let sz ← parseNat c
+      let fl ← parseNat d
+      let cap ← parseNat e
+      let exp ← parseNat f
+      return toString (size_gate_c ap fin sz fl cap exp)
+  | "size_gate_adjusted_c", [a, b, c, d, e, f] => do
+      let ap ← parseBool a
+      let fin ← parseBool b
+      let sz ← parseNat c
+      let fl ← parseNat d
+      let cap ← parseNat e
+      let exp ← parseNat f
+      return toString (size_gate_adjusted_c ap fin sz fl cap exp)
+  -- AX-X: winner/dip scale-in triggers + consecutive-loss breaker.
+  | "winner_scale_fires", [a, b, c, d, e, f, g, h, i] => do
+      let eq ← parseBool a
+      let ak ← parseBool b
+      let ck ← parseBool c
+      let s ← parseNat d
+      let ms ← parseNat e
+      let anc ← parseNat f
+      let cur ← parseNat g
+      let num ← parseNat h
+      let den ← parseNat i
+      return toString (winner_scale_fires eq ak ck s ms anc cur num den)
+  | "dip_scale_fires", [a, b, c, d, e, f, g, h] => do
+      let ak ← parseBool a
+      let ck ← parseBool b
+      let s ← parseNat c
+      let ms ← parseNat d
+      let anc ← parseNat e
+      let cur ← parseNat f
+      let num ← parseNat g
+      let den ← parseNat h
+      return toString (dip_scale_fires ak ck s ms anc cur num den)
+  | "runner_provenance", [a, b, c] => do
+      let modeEnabled ← parseBool a
+      let isLaunch ← parseBool b
+      let managed ← parseBool c
+      return toString (runner_provenance modeEnabled isLaunch managed)
+  | "scale_in_band_side_c", [a, b, c] => do
+      let lower ← parseSigned a
+      let upper ← parseSigned b
+      let active ← parseSigned c
+      return toString (scale_in_band_side_c lower upper active)
+  | "scale_in_topup_x_c", [a, b] => do
+      let side ← parseNat a
+      let top ← parseNat b
+      return toString (scale_in_topup_x_c side top)
+  | "scale_in_topup_y_c", [a, b] => do
+      let side ← parseNat a
+      let top ← parseNat b
+      return toString (scale_in_topup_y_c side top)
+  | "consec_streak", args => do
+      let obs ← parseNatList args
+      return toString (consec_streak obs)
+  | "consec_trip", m :: rest => do
+      let mx ← parseNat m
+      let obs ← parseNatList rest
+      return toString (consec_trip mx obs)
+  -- Realized-PnL family (all-Nat).
+  | "realized_gain_c", [a, b, c, d, e] => do
+      let g ← parseNat a
+      let o ← parseNat b
+      let pf ← parseNat c
+      let rw ← parseNat d
+      let dep ← parseNat e
+      return toString (realized_gain_c g o pf rw dep)
+  | "realized_loss_c", [a, b, c, d, e] => do
+      let g ← parseNat a
+      let o ← parseNat b
+      let pf ← parseNat c
+      let rw ← parseNat d
+      let dep ← parseNat e
+      return toString (realized_loss_c g o pf rw dep)
+  | "realized_net_gain_c", [a, b, c, d, e, f] => do
+      let g ← parseNat a
+      let o ← parseNat b
+      let cc ← parseNat c
+      let pf ← parseNat d
+      let rw ← parseNat e
+      let dep ← parseNat f
+      return toString (realized_net_gain_c g o cc pf rw dep)
+  | "realized_net_loss_c", [a, b, c, d, e, f] => do
+      let g ← parseNat a
+      let o ← parseNat b
+      let cc ← parseNat c
+      let pf ← parseNat d
+      let rw ← parseNat e
+      let dep ← parseNat f
+      return toString (realized_net_loss_c g o cc pf rw dep)
+  | "booked_realized", [a, b, c, d, e] => do
+      let overheadKnown ← parseBool a
+      let grossGeOverhead ← parseBool b
+      let legsPriced ← parseBool c
+      let gain ← parseNat d
+      let loss ← parseNat e
+      let result := booked_realized overheadKnown grossGeOverhead legsPriced gain loss
+      return toString result.1 ++ ":" ++ toString result.2
+  | "ta_income_c", [a, b, c, d, e] => do
+      let m ← parseNat a
+      let fee ← parseNat b
+      let r ← parseNat c
+      let pf ← parseNat d
+      let pr ← parseNat e
+      return toString (ta_income_c m fee r pf pr)
+  | "ta_outgo_c", [a, b, c] => do
+      let d ← parseNat a
+      let r ← parseNat b
+      let c ← parseNat c
+      return toString (ta_outgo_c d r c)
+  | "ta_gain_c", [a, b, c, d, e, f, g, h] => do
+      let m ← parseNat a
+      let fee ← parseNat b
+      let r ← parseNat c
+      let pf ← parseNat d
+      let pr ← parseNat e
+      let dep ← parseNat f
+      let reb ← parseNat g
+      let cl ← parseNat h
+      return toString (ta_gain_c m fee r pf pr dep reb cl)
+  | "ta_loss_c", [a, b, c, d, e, f, g, h] => do
+      let m ← parseNat a
+      let fee ← parseNat b
+      let r ← parseNat c
+      let pf ← parseNat d
+      let pr ← parseNat e
+      let dep ← parseNat f
+      let reb ← parseNat g
+      let cl ← parseNat h
+      return toString (ta_loss_c m fee r pf pr dep reb cl)
+  -- HawkFi borrowings kernels: crystallization debit, launch equity TP,
+  -- directional rebalance gate, reshape trigger.
+  | "adjustedRebalanceBenefitCents", [a, b, c] => do
+      let net ← parseNat a
+      let factorBps ← parseNat b
+      let crystallized ← parseNat c
+      return toString (adjustedRebalanceBenefitCents net factorBps crystallized)
+  | "rebalanceBenefitOk", [a, b, c, d] => do
+      let net ← parseNat a
+      let factorBps ← parseNat b
+      let crystallized ← parseNat c
+      let minBenefit ← parseNat d
+      return toString (rebalanceBenefitOk net factorBps crystallized minBenefit)
+  | "launchTpTriggered", [a, b, c] => do
+      let proceeds ← parseNat a
+      let basis ← parseNat b
+      let thresholdBps ← parseNat c
+      return toString (launchTpTriggered proceeds basis thresholdBps)
+  | "rebalanceDirectionOk", [a, b] => do
+      let dir ← parseNat a
+      let delta ← parseSigned b
+      return toString (rebalanceDirectionOk dir delta)
+  | "solDailyDrawdownBreached", [a, b, c, d, e] => do
+      let baseline ← parseNat a
+      let current ← parseNat b
+      let thresholdBps ← parseNat c
+      let enabled ← parseBool d
+      let known ← parseBool e
+      return toString (solDailyDrawdownBreached baseline current thresholdBps enabled known)
+  | "reshapeDue", [a, b, c] => do
+      let driftBins ← parseNat a
+      let triggerBins ← parseNat b
+      let inRange ← parseBool c
+      return toString (reshapeDue driftBins triggerBins inRange)
+  -- Raydium paper-only CLMM lane.
+  | "raydium_paper_runs", [a, b] => do
+      let en ← parseBool a
+      let paper ← parseBool b
+      return toString (raydium_paper_runs en paper)
+  | "raydium_candidate_admitted", [a, b, c, d, e, f, g, h, i, j, k, l, m] => do
+      let clmm ← parseBool a
+      let pricePos ← parseBool b
+      let tickPos ← parseBool c
+      let feeRatePos ← parseBool d
+      let volumePos ← parseBool e
+      let feeAprKnown ← parseBool f
+      let ageKnown ← parseBool g
+      let tvl ← parseNat h
+      let feeApr ← parseNat i
+      let age ← parseNat j
+      let tvlFloor ← parseNat k
+      let feeAprFloor ← parseNat l
+      let ageFloor ← parseNat m
+      return toString
+        (raydium_candidate_admitted clmm pricePos tickPos feeRatePos volumePos feeAprKnown
+          ageKnown tvl feeApr age tvlFloor feeAprFloor ageFloor)
+  | "raydium_exit_reason", [a, b, c, d] => do
+      let closed ← parseBool a
+      let slHit ← parseBool b
+      let tpHit ← parseBool c
+      let timeHit ← parseBool d
+      return toString (raydium_exit_reason closed slHit tpHit timeHit)
+  | "raydium_exit_c", [a, b, c, d, e, f, g] => do
+      let closed ← parseBool a
+      let equity ← parseNat b
+      let deposited ← parseNat c
+      let stopBps ← parseNat d
+      let tpBps ← parseNat e
+      let ageMs ← parseNat f
+      let maxHoldMs ← parseNat g
+      return toString (raydium_exit_c closed equity deposited stopBps tpBps ageMs maxHoldMs)
+  | "raydium_close_costs_c", [a, b, c, d, e, f, g] => do
+      let size ← parseNat a
+      let fees ← parseNat b
+      let ageHundredths ← parseNat c
+      let harvest ← parseNat d
+      let swapBps ← parseNat e
+      let conversionBps ← parseNat f
+      let txMilli ← parseNat g
+      return toString
+        (raydium_close_costs_c size fees ageHundredths harvest swapBps conversionBps txMilli)
+  | "raydium_realized_gain_c", [a, b, c, d] => do
+      let value ← parseNat a
+      let fees ← parseNat b
+      let close ← parseNat c
+      let deposit ← parseNat d
+      return toString (raydium_realized_gain_c value fees close deposit)
+  | "raydium_realized_loss_c", [a, b, c, d] => do
+      let value ← parseNat a
+      let fees ← parseNat b
+      let close ← parseNat c
+      let deposit ← parseNat d
+      return toString (raydium_realized_loss_c value fees close deposit)
+  -- Orca paper-only Whirlpool lane.
+  | "orca_paper_runs", [a, b] => do
+      let en ← parseBool a
+      let paper ← parseBool b
+      return toString (orca_paper_runs en paper)
+  | "orca_candidate_admitted", [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q] => do
+      let whirlpool ← parseBool a
+      let pricePos ← parseBool b
+      let tickPos ← parseBool c
+      let tickKnown ← parseBool d
+      let feeRatePos ← parseBool e
+      let decimalsKnown ← parseBool f
+      let liqPos ← parseBool g
+      let safe ← parseBool h
+      let volumePos ← parseBool i
+      let feeAprKnown ← parseBool j
+      let ageKnown ← parseBool k
+      let tvl ← parseNat l
+      let feeApr ← parseNat m
+      let age ← parseNat n
+      let tvlFloor ← parseNat o
+      let feeAprFloor ← parseNat p
+      let ageFloor ← parseNat q
+      return toString
+        (orca_candidate_admitted whirlpool pricePos tickPos tickKnown feeRatePos decimalsKnown
+          liqPos safe volumePos feeAprKnown ageKnown tvl feeApr age tvlFloor feeAprFloor ageFloor)
+  | "orca_exit_reason", [a, b, c, d] => do
+      let closed ← parseBool a
+      let slHit ← parseBool b
+      let tpHit ← parseBool c
+      let timeHit ← parseBool d
+      return toString (orca_exit_reason closed slHit tpHit timeHit)
+  | "orca_exit_c", [a, b, c, d, e, f, g] => do
+      let closed ← parseBool a
+      let equity ← parseNat b
+      let deposited ← parseNat c
+      let stopBps ← parseNat d
+      let tpBps ← parseNat e
+      let ageMs ← parseNat f
+      let maxHoldMs ← parseNat g
+      return toString (orca_exit_c closed equity deposited stopBps tpBps ageMs maxHoldMs)
+  | "orca_close_costs_c", [a, b, c, d, e, f, g] => do
+      let size ← parseNat a
+      let fees ← parseNat b
+      let ageHundredths ← parseNat c
+      let harvest ← parseNat d
+      let swapBps ← parseNat e
+      let conversionBps ← parseNat f
+      let txMilli ← parseNat g
+      return toString
+        (orca_close_costs_c size fees ageHundredths harvest swapBps conversionBps txMilli)
+  | "orca_realized_gain_c", [a, b, c, d] => do
+      let value ← parseNat a
+      let fees ← parseNat b
+      let close ← parseNat c
+      let deposit ← parseNat d
+      return toString (orca_realized_gain_c value fees close deposit)
+  | "orca_realized_loss_c", [a, b, c, d] => do
+      let value ← parseNat a
+      let fees ← parseNat b
+      let close ← parseNat c
+      let deposit ← parseNat d
+      return toString (orca_realized_loss_c value fees close deposit)
+  -- Raydium CLMM live-execution seam (gate + close sequencing).
+  | "raydium_live_runs", [a, b, c, d] => do
+      let enabled ← parseBool a
+      let paper ← parseBool b
+      let wallet ← parseBool c
+      let port ← parseBool d
+      return toString (raydium_live_runs enabled paper wallet port)
+  | "raydium_close_after_decrease", [a, b] => do
+      let decreased ← parseBool a
+      let closed ← parseBool b
+      return toString (raydium_close_after_decrease decreased closed)
+  -- Paper-only SOL deep-bid research lane.
+  | "sol_bid_research_active", [a, b] => do
+      let enabled ← parseBool a
+      let paper ← parseBool b
+      return toString (sol_bid_research_active enabled paper)
+  | "sol_bid_width_ok", [a, b] => do
+      let required ← parseNat a
+      let maxWidth ← parseNat b
+      return toString (sol_bid_width_ok required maxWidth)
+  | "sol_bid_entry_admitted", [a, b] => do
+      let researchActive ← parseBool a
+      let bandOk ← parseBool b
+      return toString (sol_bid_entry_admitted researchActive bandOk)
+  | "sol_bid_fill_evidence", [a, b, c] => do
+      let inBand ← parseBool a
+      let fees ← parseBool b
+      let observed ← parseBool c
+      return toString (sol_bid_fill_evidence inBand fees observed)
+  | "sol_bid_close_cost_c", [a, b, c, d, e, f, g, h] => do
+      let size ← parseNat a
+      let xLeg ← parseNat b
+      let fees ← parseNat c
+      let ageHundredths ← parseNat d
+      let harvest ← parseNat e
+      let exitSwapBps ← parseNat f
+      let conversionBps ← parseNat g
+      let txMilli ← parseNat h
+      return toString
+        (sol_bid_close_cost_c size xLeg fees ageHundredths harvest exitSwapBps conversionBps
+          txMilli)
+  -- Support-anchored asymmetric range lane (paper-first).
+  | "support_range_active", [a, b] => do
+      let enabled ← parseBool a
+      let paper ← parseBool b
+      return toString (support_range_active enabled paper)
+  | "support_range_widen", [a, b, c, d] => do
+      let enabled ← parseBool a
+      let known ← parseBool b
+      let peak ← parseBool c
+      let far ← parseBool d
+      return toString (support_range_widen enabled known peak far)
+  | "support_range_exit", [a, b, c, d] => do
+      let enabled ← parseBool a
+      let metaKnown ← parseBool b
+      let invalidated ← parseBool c
+      let timeboxed ← parseBool d
+      return toString (support_range_exit enabled metaKnown invalidated timeboxed)
+  | "support_range_width_ok", [a, b, c] => do
+      let lower ← parseNat a
+      let upper ← parseNat b
+      let maxWidth ← parseNat c
+      return toString (support_range_width_ok lower upper maxWidth)
+  -- Dynamic entry-ticket bounds + percentage ceiling.
+  | "dynamic_min_ticket_cents", [a, b, c] => do
+      let staticMin ← parseNat a
+      let equity ← parseNat b
+      let pctBps ← parseNat c
+      return toString (dynamic_min_ticket_cents staticMin equity pctBps)
+  | "dynamic_max_ticket_cents", [a, b, c] => do
+      let staticMax ← parseNat a
+      let equity ← parseNat b
+      let pctBps ← parseNat c
+      return toString (dynamic_max_ticket_cents staticMax equity pctBps)
+  | "cap_entry_size_pct_c", [a, b, c] => do
+      let size ← parseNat a
+      let equity ← parseNat b
+      let pctBps ← parseNat c
+      return toString (cap_entry_size_pct_c size equity pctBps)
+  -- Supervised proposal hold, entry range compatibility, halt override, metric gates.
+  | "supervisedHold", [a, b, c] => do
+      let mode ← parseProposalMode a
+      let approved ← parseBool b
+      let act ← parseAction c
+      return toString (supervisedHold mode approved act)
+  | "entryRangeCompatible", [a, b, c, d] => do
+      let mode ← parseNat a
+      let active ← parseSigned b
+      let lower ← parseSigned c
+      let upper ← parseSigned d
+      return toString (entryRangeCompatible mode active lower upper)
+  | "halt_armed_since", [a, b, c, d] => do
+      let hasPost ← parseBool a
+      let rollingNeg ← parseBool b
+      let rollingMag ← parseNat c
+      let thresholdMag ← parseNat d
+      return toString (halt_armed_since hasPost rollingNeg rollingMag thresholdMag)
+  | "enter_gate", [a, b] => do
+      let known ← parseBool a
+      let passes ← parseBool b
+      return toString (enter_gate known passes)
+  | "mark_exit_fires", [a, b] => do
+      let known ← parseBool a
+      let cond ← parseBool b
+      return toString (mark_exit_fires known cond)
+  -- Multi-venue capability / fee accounting / exit locks.
+  | "venue_can_rebalance", [a, b] => do
+      let ranged ← parseBool a
+      let atomic ← parseBool b
+      return toString (venue_can_rebalance ranged atomic)
+  | "venue_can_select_range", [a] => do
+      let ranged ← parseBool a
+      return toString (venue_can_select_range ranged)
+  | "venue_capability_known", [a, b] => do
+      let known ← parseBool a
+      let cap ← parseBool b
+      return toString (venue_capability_known known cap)
+  | "prior_fee_credit", [a, b, c] => do
+      let embedded ← parseBool a
+      let embeddedFees ← parseNat b
+      let claimedFees ← parseNat c
+      return toString (prior_fee_credit embedded embeddedFees claimedFees)
+  | "venue_realized_gain_c", [a, b, c, d, e, f, g] => do
+      let embedded ← parseBool a
+      let gross ← parseNat b
+      let overhead ← parseNat c
+      let embeddedFees ← parseNat d
+      let claimedFees ← parseNat e
+      let rewards ← parseNat f
+      let deposit ← parseNat g
+      return toString
+        (venue_realized_gain_c embedded gross overhead embeddedFees claimedFees rewards deposit)
+  | "position_closable", [a, b] => do
+      let blocked ← parseBool a
+      let remaining ← parseBool b
+      return toString (position_closable blocked remaining)
+  | "booked_closed", [a, b] => do
+      let blocked ← parseBool a
+      let remaining ← parseBool b
+      return toString (booked_closed blocked remaining)
+  -- Weighted entry score unknown-fee exclusion.
+  | "fee_score_term_milli", [a, b, c] => do
+      let measured ← parseBool a
+      let ratio ← parseNat b
+      let weight ← parseNat c
+      return toString (fee_score_term_milli measured ratio weight)
+  | "weighted_entry_score_milli", [a, b, c, d] => do
+      let measured ← parseBool a
+      let ratio ← parseNat b
+      let weight ← parseNat c
+      let base ← parseNat d
+      return toString (weighted_entry_score_milli measured ratio weight base)
+  -- Settlement quote shortfall + dyadic chunk conservation.
+  | "settlement_shortfall_bps", [a, b] => do
+      let spot ← parseNat a
+      let quoted ← parseNat b
+      return toString (settlement_shortfall_bps spot quoted)
+  | "settlement_shortfall_blocks", [a, b, c] => do
+      let spot ← parseNat a
+      let quoted ← parseNat b
+      let maxBps ← parseNat c
+      return toString (settlement_shortfall_blocks spot quoted maxBps)
+  | "dyadic_chunk", [a, b] => do
+      let amount ← parseNat a
+      let divisor ← parseNat b
+      return toString (dyadic_chunk amount divisor)
+  | "dyadic_remainder", [a, b] => do
+      let amount ← parseNat a
+      let divisor ← parseNat b
+      return toString (dyadic_remainder amount divisor)
+  | "probe_chunk_usable", [a, b, c] => do
+      let chunk ← parseNat a
+      let amount ← parseNat b
+      let previous ← parseNat c
+      return toString (probe_chunk_usable chunk amount previous)
+  -- Exit cooldown + OOR escalation counter.
+  | "cooldown_low_yield_ms", [a, b, c, d, e, f, g] => do
+      let enabled ← parseBool a
+      let densityKnown ← parseBool b
+      let density ← parseNat c
+      let oorMs ← parseNat d
+      let minMs ← parseNat e
+      let high ← parseNat f
+      let low ← parseNat g
+      return toString (cooldown_low_yield_ms enabled densityKnown density oorMs minMs high low)
+  | "cooldown_ms", [a, b, c, d, e, f, g, h, i, j, k] => do
+      let isOor ← parseBool a
+      let existing ← parseNat b
+      let oorMs ← parseNat c
+      let repeatMs ← parseNat d
+      let maxExits ← parseNat e
+      let feeEnabled ← parseBool f
+      let densityKnown ← parseBool g
+      let density ← parseNat h
+      let minMs ← parseNat i
+      let high ← parseNat j
+      let low ← parseNat k
+      return toString
+        (cooldown_ms isOor existing oorMs repeatMs maxExits feeEnabled densityKnown density
+          minMs high low)
+  | "next_oor_exit_count", [a, b] => do
+      let isOor ← parseBool a
+      let existing ← parseNat b
+      return toString (next_oor_exit_count isOor existing)
+  | "cooldown_merge_until", args => runN2 cooldown_merge_until args
+  | "cooldown_merge_oor_count", args => runN2 cooldown_merge_oor_count args
+  -- Shadow hedge (#493) kernels.
+  | "hedged_net_pnl_c", [a, b, c, d, e] => do
+      let lp ← parseOptSigned a
+      let hr ← parseOptSigned b
+      let hu ← parseOptSigned c
+      let fn ← parseOptSigned d
+      let hc ← parseOptSigned e
+      return renderOptSigned (hedged_net_pnl_c lp hr hu fn hc)
+  | "hedge_shadow_active", [a, b] => do
+      let enabled ← parseBool a
+      let paper ← parseBool b
+      return toString (hedge_shadow_active enabled paper)
+  | "target_short_qty_no_overhedge", [a, b] => do
+      let qty ← parseNat a
+      let ratioBps ← parseNat b
+      return toString (target_short_qty_no_overhedge qty ratioBps)
+  | "hedge_drift_exceeds", [a, b, c] => do
+      let current ← parseNat a
+      let target ← parseNat b
+      let bandBps ← parseNat c
+      return toString (hedge_drift_exceeds current target bandBps)
+  | "hedge_trade_cost_c", [a, b, c] => do
+      let notional ← parseNat a
+      let feeBps ← parseNat b
+      let slipBps ← parseNat c
+      return toString (hedge_trade_cost_c notional feeBps slipBps)
+  | "hedge_rebalance_trigger", [a, b, c, d, e] => do
+      let current ← parseNat a
+      let target ← parseNat b
+      let markC ← parseNat c
+      let bandBps ← parseNat d
+      let minNotional ← parseNat e
+      return toString (hedge_rebalance_trigger current target markC bandBps minNotional)
+  | "hedge_rebalance_cost_and_trigger", [a, b, c, d, e, f, g] => do
+      let current ← parseNat a
+      let target ← parseNat b
+      let markC ← parseNat c
+      let bandBps ← parseNat d
+      let feeBps ← parseNat e
+      let slipBps ← parseNat f
+      let minNotional ← parseNat g
+      let result :=
+        hedge_rebalance_cost_and_trigger current target markC bandBps feeBps slipBps
+          minNotional
+      return toString result.1 ++ ":" ++ toString result.2
+  -- #490/#491 merged invariants.
+  | "ta_pnl_gate_min", [a, b, c, d] => do
+      let known ← parseBool a
+      let netNeg ← parseBool b
+      let netMag ← parseNat c
+      let minBuffer ← parseNat d
+      return toString (ta_pnl_gate_min known netNeg netMag minBuffer)
+  | "stable_daily_fees", [tvl, a, b, c, d, e, f] => do
+      let tvlC ← parseNat tvl
+      let w30 ← parseOptNat a
+      let w1 ← parseOptNat b
+      let w2 ← parseOptNat c
+      let w4 ← parseOptNat d
+      let w12 ← parseOptNat e
+      let w24 ← parseOptNat f
+      return renderOptNat (stable_daily_fees tvlC w30 w1 w2 w4 w12 w24)
+  | "scale_entry_legs", [a, b, c] => do
+      let xC ← parseNat a
+      let yC ← parseNat b
+      let anchorC ← parseNat c
+      return renderOptPair (scale_entry_legs xC yC anchorC)
+  | "hot_window_depth_band_empty", [a, b, c, d, e, f] => do
+      let guardsOk ← parseBool a
+      let maxPresent ← parseBool b
+      let entryC ← parseSigned c
+      let minTvlC ← parseSigned d
+      let maxTvlC ← parseSigned e
+      let shareBps ← parseNat f
+      return toString
+        (hot_window_depth_band_empty guardsOk maxPresent entryC minTvlC maxTvlC shareBps)
+  | "needs_hot_window_stats_refresh", [a, b, c, d] => do
+      let observedKnown ← parseBool a
+      let observedAt ← parseNat b
+      let now ← parseNat c
+      let maxAge ← parseNat d
+      return toString (needs_hot_window_stats_refresh observedKnown observedAt now maxAge)
+  | "resolve_universe_page_size", [a, b, c, d] => do
+      let active ← parseNat a
+      let configuredPositive ← parseBool b
+      let configuredFloor ← parseNat c
+      let expectedRequests ← parseNat d
+      return toString
+        (resolve_universe_page_size active configuredPositive configuredFloor expectedRequests)
+  -- Wave 3/4 merged invariants (#504/#506/#509/#511/#514).
+  | "time_in_range_bps", [a, b] => do
+      let age ← parseNat a
+      let oor ← parseNat b
+      return renderOptNat (time_in_range_bps age oor)
+  | "max_single_position_width_bins", [] => some (toString max_single_position_width_bins)
+  | "max_single_position_half_width", [] => some (toString max_single_position_half_width)
+  | "range_half_cap", args => runN1 range_half_cap args
+  | "range_multiplier_milli", args => runN2 range_multiplier_milli args
+  | "range_scaled_half", args => runN2 range_scaled_half args
+  | "range_half_width_bins", [a, b, c, d, e] => do
+      let base ← parseNat a
+      let stddev ← parseNat b
+      let ref ← parseNat c
+      let maxFull ← parseNat d
+      let coverage ← parseNat e
+      return toString (range_half_width_bins base stddev ref maxFull coverage)
+  | "range_total_width_bins", args => runN1 range_total_width_bins args
+  | "slots_to_fill", [a, b, c] => do
+      let spendable ← parseNat a
+      let remaining ← parseNat b
+      let ticket ← parseNat c
+      return toString (slots_to_fill spendable remaining ticket)
+  | "slot_aware_size_c", [a, b, c, d, e, f] => do
+      let wallet ← parseNat a
+      let gas ← parseNat b
+      let slots ← parseNat c
+      let ticket ← parseNat d
+      let cap ← parseNat e
+      let maxEntry ← parseNat f
+      return toString (slot_aware_size_c wallet gas slots ticket cap maxEntry)
+  | "priority_fee_micro_lamports", [a, b, c] => do
+      let cu ← parseNat a
+      let maxFee ← parseNat b
+      let requested ← parseNat c
+      return toString (priority_fee_micro_lamports cu maxFee requested)
+  | "priority_fee_lamports", args => runN2 priority_fee_lamports args
+  | "compound_headroom_c", [a, b, c, d] => do
+      let ok ← parseBool a
+      let portfolio ← parseNat b
+      let pct ← parseNat c
+      let exposure ← parseNat d
+      return toString (compound_headroom_c ok portfolio pct exposure)
+  | "compound_target_c", args => runN2 compound_target_c args
+  | "liquid_fee_cash_c", args => runN2 liquid_fee_cash_c args
+  | "decompose_net_c", [a, b, c, d] => do
+      let gross ← parseSigned a
+      let il ← parseSigned b
+      let slippage ← parseSigned c
+      let gas ← parseSigned d
+      return toString (decompose_net_c gross il slippage gas)
+  | "rebalance_new_size_c", args => runN2 rebalance_new_size_c args
+  | "rebalance_mark_delta_c", [a, b] => do
+      let size ← parseNat a
+      let lp ← parseNat b
+      return toString (rebalance_mark_delta_c size lp)
+  | "rebalance_equity_delta_c", [a, b, c] => do
+      let size ← parseNat a
+      let lp ← parseNat b
+      let cost ← parseNat c
+      return toString (rebalance_equity_delta_c size lp cost)
+  | "rebalance_post_equity_c", [a, b, c, d] => do
+      let pre ← parseSigned a
+      let size ← parseNat b
+      let lp ← parseNat c
+      let cost ← parseNat d
+      return toString (rebalance_post_equity_c pre size lp cost)
+  | "token2022_entry_rejects", [a, b, c] => do
+      let kind ← parseNat a
+      let configUnsafe ← parseBool b
+      let allow ← parseBool c
+      return toString (token2022_entry_rejects kind configUnsafe allow)
+  | "token2022_tlv_rejects", allowArg :: rest => do
+      let allow ← parseBool allowArg
+      let entries ← parseNatPairList rest
+      return toString (token2022_tlv_rejects entries allow)
+  | "token2022_screen_safe", decodableArg :: allowArg :: rest => do
+      let decodable ← parseBool decodableArg
+      let allow ← parseBool allowArg
+      let entries ← parseNatPairList rest
+      return toString (token2022_screen_safe decodable entries allow)
+  -- DLMM Pro paper-only scheduled-fee lane.
+  | "dlmm_pro_paper_runs", [a, b] => do
+      let en ← parseBool a
+      let paper ← parseBool b
+      return toString (dlmm_pro_paper_runs en paper)
+  | "dlmm_pro_activation_ready", [a, b, c] => do
+      let known ← parseBool a
+      let now ← parseNat b
+      let activation ← parseNat c
+      return toString (dlmm_pro_activation_ready known now activation)
+  | "dlmm_pro_breaker_clear", [a, b, c, d] => do
+      let trippedKnown ← parseBool a
+      let tripped ← parseBool b
+      let actionsKnown ← parseBool c
+      let actionsDisabled ← parseBool d
+      return toString
+        (dlmm_pro_breaker_clear trippedKnown tripped actionsKnown actionsDisabled)
+  | "dlmm_pro_access_open", [a, b, c, d, e, f, g, h, i] => do
+      let isActive ← parseBool a
+      let activationKnown ← parseBool b
+      let eligible ← parseBool c
+      let trippedKnown ← parseBool d
+      let tripped ← parseBool e
+      let actionsKnown ← parseBool f
+      let actionsDisabled ← parseBool g
+      let now ← parseNat h
+      let activation ← parseNat i
+      return toString
+        (dlmm_pro_access_open isActive activationKnown eligible trippedKnown tripped
+          actionsKnown actionsDisabled now activation)
+  | "dlmm_pro_candidate_admitted", [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o,
+      p, q, r, s, t, u, v, w] => do
+      let venueOk ← parseBool a
+      let priceOk ← parseBool b
+      let tickKnown ← parseBool c
+      let scheduleKnown ← parseBool d
+      let isActive ← parseBool e
+      let eligible ← parseBool f
+      let activationKnown ← parseBool g
+      let trippedKnown ← parseBool h
+      let tripped ← parseBool i
+      let actionsKnown ← parseBool j
+      let actionsDisabled ← parseBool k
+      let tvlKnown ← parseBool l
+      let volumePos ← parseBool m
+      let feeKnown ← parseBool n
+      let ageKnown ← parseBool o
+      let now ← parseNat p
+      let activation ← parseNat q
+      let tvl ← parseNat r
+      let feeApr ← parseNat s
+      let age ← parseNat t
+      let tvlFloor ← parseNat u
+      let feeAprFloor ← parseNat v
+      let ageFloor ← parseNat w
+      return toString
+        (dlmm_pro_candidate_admitted venueOk priceOk tickKnown scheduleKnown isActive
+          eligible activationKnown trippedKnown tripped actionsKnown actionsDisabled
+          tvlKnown volumePos feeKnown ageKnown now activation tvl feeApr age tvlFloor
+          feeAprFloor ageFloor)
+  | "dlmm_pro_period_fee", [a, b, c, d] => do
+      let cliff ← parseNat a
+      let floor ← parseNat b
+      let decay ← parseNat c
+      let k ← parseNat d
+      return toString (dlmm_pro_period_fee cliff floor decay k)
+  | "dlmm_pro_sum_fee", [a, b, c, d] => do
+      let cliff ← parseNat a
+      let floor ← parseNat b
+      let decay ← parseNat c
+      let n ← parseNat d
+      return toString (dlmm_pro_sum_fee cliff floor decay n)
+  | "dlmm_pro_avg_fee", [a, b, c, d] => do
+      let cliff ← parseNat a
+      let floor ← parseNat b
+      let decay ← parseNat c
+      let n ← parseNat d
+      return toString (dlmm_pro_avg_fee cliff floor decay n)
+  -- Version policy enter-only halt (#499).
+  | "versionPolicyBlocksAction", [a, b] => do
+      let action ← parseNat a
+      let blocksEnter ← parseBool b
+      return toString (versionPolicyBlocksAction action blocksEnter)
+  | "versionPolicyBlocksEnter", [a, b, c, d, e, f, g] => do
+      let enabled ← parseBool a
+      let override ← parseBool b
+      let valid ← parseBool c
+      let fresh ← parseBool d
+      let verified ← parseBool e
+      let inGrace ← parseBool f
+      let versionBelow ← parseBool g
+      return toString
+        (versionPolicyBlocksEnter enabled override valid fresh verified inGrace versionBelow)
+  -- Jupiter Swap V2 route selection + fail-closed verifier gates.
+  | "jupiter_v2_route_action", [a, b, c, d] => do
+      let mode ← parseNat a
+      let available ← parseBool b
+      let verified ← parseBool c
+      let improves ← parseBool d
+      return toString (jupiter_v2_route_action mode available verified improves)
+  | "jupiter_v2_sim_gate", [a, b] => do
+      let required ← parseBool a
+      let complete ← parseBool b
+      return toString (jupiter_v2_sim_gate required complete)
+  | "jupiter_v2_rfq_gate", [a, b] => do
+      let router ← parseBool a
+      let original ← parseBool b
+      return toString (jupiter_v2_rfq_gate router original)
+  -- Jupiter Swap V2 net output + route selection + fee-cap/RFQ gates.
+  | "jupiter_v2_net_out", [a, b, c, d, e] => do
+      let gross ← parseNat a
+      let feeBps ← parseNat b
+      let extraFee ← parseNat c
+      let priorityOut ← parseNat d
+      let landingMicros ← parseNat e
+      return toString (jupiter_v2_net_out gross feeBps extraFee priorityOut landingMicros)
+  | "jupiter_v2_prefers_v2", [a, b, c] => do
+      let v2Net ← parseNat a
+      let v1Net ← parseNat b
+      let minImprovementBps ← parseNat c
+      return toString (jupiter_v2_prefers_v2 v2Net v1Net minImprovementBps)
+  | "jupiter_v2_route_select", [a, b, c, d, e, f] => do
+      let mode ← parseNat a
+      let available ← parseBool b
+      let verified ← parseBool c
+      let feeKnown ← parseBool d
+      let expiryOk ← parseBool e
+      let improves ← parseBool f
+      return toString
+        (jupiter_v2_route_select mode available verified feeKnown expiryOk improves)
+  | "jupiter_v2_v1_fee_cap_ok", [a, b] => do
+      let configFeeOk ← parseBool a
+      let hasComputeBudgetInstruction ← parseBool b
+      return toString (jupiter_v2_v1_fee_cap_ok configFeeOk hasComputeBudgetInstruction)
+  | "jupiter_v2_legacy_fee_cap_ok", [a, b, c, d] => do
+      let instructionsValid ← parseBool a
+      let effectiveLimit ← parseNat b
+      let maxPrice ← parseNat c
+      let maxFeeLamports ← parseNat d
+      return toString
+        (jupiter_v2_legacy_fee_cap_ok instructionsValid effectiveLimit maxPrice maxFeeLamports)
+  | "jupiter_v2_fee_cap_ok", [a, b, c, d, e, f, g] => do
+      let isV1 ← parseBool a
+      let configFeeOk ← parseBool b
+      let hasComputeBudgetInstruction ← parseBool c
+      let legacyInstructionsValid ← parseBool d
+      let effectiveLimit ← parseNat e
+      let maxPrice ← parseNat f
+      let maxFeeLamports ← parseNat g
+      return toString
+        (jupiter_v2_fee_cap_ok isV1 configFeeOk hasComputeBudgetInstruction
+          legacyInstructionsValid effectiveLimit maxPrice maxFeeLamports)
+  | "jupiter_v2_rfq_bytes_immutable", [a, b] => do
+      let originalDigest ← parseNat a
+      let candidateDigest ← parseNat b
+      return toString (jupiter_v2_rfq_bytes_immutable originalDigest candidateDigest)
+  | "jupiter_v2_rfq_submit_ok", [a, b, c, d, e, f] => do
+      let mode ← parseNat a
+      let requiresImmutability ← parseBool b
+      let signed ← parseBool c
+      let verified ← parseBool d
+      let originalDigest ← parseNat e
+      let candidateDigest ← parseNat f
+      return toString
+        (jupiter_v2_rfq_submit_ok mode requiresImmutability signed verified originalDigest
+          candidateDigest)
+  -- Marketplace config packs and copy-signal v2 (#500).
+  | "copy_signal_v2_effective_cap", [a, b, c] => do
+      let validSignal ← parseBool a
+      let localCap ← parseNat b
+      let weightBps ← parseNat c
+      return toString (copy_signal_v2_effective_cap validSignal localCap weightBps)
+  | "copy_signal_v2_follower_action", [a, b, c] => do
+      let localExit ← parseBool a
+      let validSignal ← parseBool b
+      let creatorAction ← parseNat c
+      return toString (copy_signal_v2_follower_action localExit validSignal creatorAction)
+  | "config_pack_install_ok", [a, b, c] => do
+      let forbiddenKey ← parseBool a
+      let nonPaperTokenMode ← parseBool b
+      let paperTradingFalse ← parseBool c
+      let result :=
+        config_pack_install_ok forbiddenKey nonPaperTokenMode paperTradingFalse
+      return toString result.1 ++ ":" ++ toString result.2
+  -- Runner dip-entry lifecycle + realized observation-window floors.
+  | "provably_unfilled_single_sided_y", [a, b, c, d, e, f, g, h, i, j] => do
+      let entryX ← parseNat a
+      let entryY ← parseNat b
+      let fees ← parseNat c
+      let rewards ← parseNat d
+      let active ← parseSigned e
+      let upper ← parseSigned f
+      let paper ← parseBool g
+      let neverRange ← parseBool h
+      let liveX ← parseNat i
+      let liveY ← parseNat j
+      return
+        toString
+          (provably_unfilled_single_sided_y entryX entryY fees rewards active upper paper
+            neverRange liveX liveY)
+  | "plan_chase_up_band", [a, b, c] => do
+      let active ← parseSigned a
+      let dip ← parseSigned b
+      let half ← parseSigned c
+      return renderOptSignedPair (plan_chase_up_band active dip half)
+  | "runner_relist_action", [a, b, c, d, e] => do
+      let filled ← parseBool a
+      let actionable ← parseBool b
+      let active ← parseSigned c
+      let lower ← parseSigned d
+      let upper ← parseSigned e
+      return toString (runner_relist_action filled actionable active lower upper)
+  | "realized_tir_min_tracked_ms", [a, b, c, d] => do
+      let scan ← parseNat a
+      let floor ← parseNat b
+      let hasOverride ← parseBool c
+      let override ← parseNat d
+      return toString (realized_tir_min_tracked_ms scan floor hasOverride override)
+  | "net_bleed_min_age_ms", [a, b, c] => do
+      let floor ← parseNat a
+      let hasOverride ← parseBool b
+      let override ← parseNat c
+      return toString (net_bleed_min_age_ms floor hasOverride override)
+  -- Stats-source comparability. Numeric encoding (pinned by TS parity):
+  -- 1 = datapi, 2 = geckoterminal, 0 = any unmeasured source (heuristic /
+  -- unknown / undefined / legacy). Ids > 2 are invalid and fail closed as
+  -- unmeasured in the kernel; hosts encode them as 0.
+  | "stats_source_measured", [a] => do
+      let id ← parseNat a
+      return toString (stats_source_measured id)
+  | "stats_source_comparable", [a, b] => do
+      let current ← parseNat a
+      let reference ← parseNat b
+      return toString (stats_source_comparable current reference)
+  -- Settlement retry state machine (`retryableJob`): 0 = terminal,
+  -- 1 = retryable, 2 = prepared-no-signature (never re-quoted).
+  | "settlement_retry_state", [a, b, c] => do
+      let preparedNoSig ← parseBool a
+      let transient ← parseBool b
+      let expired ← parseBool c
+      return toString (settlement_retry_state preparedNoSig transient expired)
+  | "systemone_cohort_floor", [a] => do
+      let minSamples ← parseNat a
+      return toString (systemone_cohort_floor minSamples)
+  | "systemone_promotion_ready",
+      [a, b, c, d, e, f, g, h, i, j, k] => do
+      let total ← parseNat a
+      let high ← parseNat b
+      let low ← parseNat c
+      let minSamples ← parseNat d
+      let avgLift ← parseBool e
+      let highAvgPos ← parseBool f
+      let winNonNeg ← parseBool g
+      let pfLift ← parseBool h
+      let calibration ← parseBool i
+      let brierBeats ← parseBool j
+      let singleProvider ← parseBool k
+      return toString (systemone_promotion_ready total high low minSamples avgLift
+        highAvgPos winNonNeg pfLift calibration brierBeats singleProvider)
+  | _, _ => none
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | kernel :: rest =>
+      match runKernel kernel rest with
+      | some out => do
+          IO.println out
+          return 0
+      | none =>
+          IO.eprintln s!"prism-kernels: bad kernel or args: {kernel} {rest}"
+          return 2
+  | [] =>
+      IO.eprintln "usage: prism-kernels <kernel> <args...>"
+      return 2

@@ -1,0 +1,256 @@
+---
+name: verify-cooldown-breaker
+description: Check pool cooldown/breaker invariants (OOR escalation, low-yield fee-density band monotone, low-yield exits preserve the OOR escalation count, breaker/kill-switch cooldown horizon merge is max, a failed existing-cooldown read defers every arm and never shrinks the persisted horizon, cooldown blocks ENTER only and never EXIT, failed ledger read blocks ENTER fail-closed) with native everystate TLA+ fixed/buggy configs, cooldown Lean kernels/parity, and the real cooldown tests. Use when touching engine/cooldown.ts, engine/pool-pnl-kill-switch.ts, pool cooldown/breaker wiring in engine/cycle/program-policy.ts / engine/cycle/live-entry-gates.ts / engine/cycle/live-pool-signals.ts, native/tla/Cooldown*, or cooldown Lean kernels/parity.
+---
+
+# Verify cooldown & breaker
+
+## The promise
+
+The persisted per-pool cooldown path:
+
+- **OOR escalation** (`computeCooldownForExit` / `nextOorExitCount("oor")`):
+  the first OOR exits use `OOR_COOLDOWN_MS`; once `consecutiveOorExits + 1`
+  reaches `MAX_OOR_COOLDOWN_EXITS` every subsequent OOR exit uses
+  `REPEAT_OOR_COOLDOWN_MS`; only OOR exits advance the persisted counter.
+- **Low-yield exits preserve the OOR count** (`nextOorExitCount("low-yield")`)
+  and scale the static duration by measured fee density: high density ->
+  `FEE_DENSITY_COOLDOWN_MIN_MS`, low density -> static, in between linear
+  interpolation, clamped; disabled/unavailable/inverted band -> static
+  (never swap/invert floor/static).
+- **Consecutive-loss breaker** (`findConsecutiveLossTrips`) and
+  **trailing-sum kill switch** (`findPoolPnlKillSwitchTrips`) arm the same
+  pool cooldown and merge horizons by **max(existing, desired)**
+  (`buildKillSwitchCooldown`). Exit cooldown writes (OOR / low-yield /
+  re-entry churn throttle) use the same horizon merge
+  (`mergePoolCooldown`): a shorter later exit write never shortens an active
+  cooldown, and the persisted OOR count is monotonic by max too.
+- **Read-failure arms defer, never shrink**: when the existing-row read at
+  an arm site fails (trailing kill switch, consecutive-loss breaker, exit
+  cooldown), the arm is deferred — no `setPoolCooldown` write fires against
+  a presumed-empty row (which would INSERT OR REPLACE-shrinks a longer
+  active horizon) — and the pool latches in the in-process fail-closed set
+  (`poolCooldownWriteFailures`) so ENTER stays blocked until a merged arm
+  persists (breaker arms retry each cycle and latch-clear on a readable
+  covering row; the ENTER gate's own read failure also blocks ENTER).
+- **Cooldown blocks ENTER only**: the ENTER cooldown gate
+  (`checkEnterCooldownGate` / cooldown lookup) skips ENTER while active, and
+  EXIT is always allowed while cooling (capital protection precedes gates);
+  a failed cooldown-ledger read rejects ENTER fail-closed (a readable empty
+  ledger permits it) while EXIT stays free.
+- Unknown/non-finite realized closes (code 0) neither count toward the
+  consecutive-loss streak nor break it (priced non-loss resets it).
+
+If this breaks, a pool either re-enters while cooling (churn bleed), loses its
+OOR escalation history (demoted to base cooldown), gets an inverted density
+band, has a kill-switch horizon replaced/shorter than existing, has a longer
+persisted horizon shrunk by a transient read failure at arm time, or has its
+EXIT blocked by a cooldown gate.
+
+## Where the property lives
+
+- `native/tla/Cooldown.tla` — temporal model: `RecordOorExit`,
+  `LowYieldExit(class)`, `RecordPricedClose(code)`, `BreakerScan`,
+  `KillSwitchScan` (via `ArmCooldown(desiredUntil)`), plus the read-failure
+  arm actions `SeedExistingCooldown`, `OorExitOnReadError`,
+  `LowYieldExitOnReadError`, `ArmCooldownOnReadError` (enabled only under
+  `CooldownReadError`); `AttemptEnter`, `AttemptExit`, `Tick`; invariants
+  `TypeInvariant`, `OorEscalationEscalates`, `LowYieldPreservesOorCount`,
+  `FeeDensityBandMonotone`, `HorizonMergeIsMax` (readable arms only),
+  `ArmNeverShrinksOnReadError`, `CooldownBlocksEnter`,
+  `CooldownNeverBlocksExit`, `UnreadableLedgerBlocksEnter`.
+- Configs under `native/tla/` (twelve):
+  - must pass: `CooldownFixed.cfg`, `CooldownLedgerFixed.cfg`,
+    `CooldownReadFailFixed.cfg`;
+  - negative controls (must fail exactly one invariant):
+    `CooldownOorEscalationBuggy.cfg` (`OorEscalationEscalates`),
+    `CooldownLowYieldResetBuggy.cfg` (`LowYieldPreservesOorCount`),
+    `CooldownDensityBandBuggy.cfg` (`FeeDensityBandMonotone`),
+    `CooldownHorizonBuggy.cfg` (`HorizonMergeIsMax`),
+    `CooldownExitHorizonBuggy.cfg` (`HorizonMergeIsMax`),
+    `CooldownEnterBuggy.cfg` (`CooldownBlocksEnter`),
+    `CooldownExitBuggy.cfg` (`CooldownNeverBlocksExit`),
+    `CooldownLedgerBuggy.cfg` (`UnreadableLedgerBlocksEnter`),
+    `CooldownReadFailBuggy.cfg` (`ArmNeverShrinksOnReadError`).
+- `scripts/tla-verify.sh` registers the model and all twelve configs; the
+  registry check fails on any unregistered `.cfg` under `native/tla/`.
+- Engine source the model mirrors (read alongside any change):
+  `engine/cooldown.ts` `computeCooldownForExit`,
+  `computeLowYieldCooldownMs`, `nextOorExitCount`, `mergePoolCooldown`;
+  `engine/pool-pnl-kill-switch.ts` `findConsecutiveLossTrips`,
+  `findPoolPnlKillSwitchTrips`; `engine/cycle/program-policy.ts`
+  `buildKillSwitchCooldown`, `armTrailingPnlCooldowns` /
+  `armConsecutiveLossCooldowns`, `readExistingCooldownForArm` (defer on
+  read error + fail-closed latch), `classifyExitCooldownTrigger`,
+  `resolveFeeDensityPerDay`; `engine/cycle/live-pool-signals.ts`
+  `resolveExitCooldown` (merged writes via `mergePoolCooldown`, defer on
+  read error); `engine/cycle/live-entry-gates.ts` `checkEnterCooldownGate`
+  (including the write-failure fail-closed set and ledger-read failure
+  branch); `engine/risk-service.ts` EXIT precedence (gate 1).
+- Complementary Lean kernels + laws + parity:
+  `native/lean/PrismFormal/Kernels.lean` — `cooldown_low_yield_ms`,
+  `cooldown_ms`, `next_oor_exit_count`, `cooldown_merge_until`,
+  `cooldown_merge_oor_count`, `consec_streak`, `consec_trip`,
+  `halt_blocks_enter`, `capital_exit`; laws in `Laws.lean`
+  (`cooldown_low_yield_monotone_density`, OOR escalation/first-principles,
+  `next_oor_exit_count_low_yield_preserves`, `cooldown_merge_until_ge_existing`,
+  `cooldown_merge_until_ge_candidate`, `cooldown_merge_until_never_shortens`,
+  `cooldown_merge_oor_count_ge_existing`,
+  `cooldown_merge_oor_count_ge_candidate`); differential parity in
+  `bench/lean-parity.test.ts`.
+- Real-code tests: `bench/cooldown-density.test.ts`,
+  `bench/property-cooldown.test.ts`, `bench/pool-pnl-kill-switch.test.ts`,
+  `bench/cooldown-read-failure.test.ts` (read-failure deferral at all
+  three arm sites), `bench/exit-cooldown-write-failure.test.ts`.
+
+## Tool and why
+
+TLA+ checked by the native **everystate** model checker (single Rust binary
+from the lockfile-pinned dev dependency; **zero Java**, no TLC/JDK/mutable
+jar). Cooldown gating, exit-kind interleavings, breaker/trailing scans and
+horizon merge are temporal/state-machine properties, so bounded TLA+
+exploration covers every ordering in scope. The pure cooldown arithmetic
+(escalation threshold, density band monotonicity/bounds, count persistence,
+consecutive-loss streak semantics) is also kernelized in Lean 4 and checked by
+differential parity vectors against the real TS functions.
+
+## Run the check
+
+```bash
+bun run verify:tla
+```
+
+Pass:
+
+- `CooldownFixed`, `CooldownLedgerFixed` and `CooldownReadFailFixed`
+  report `ok: … holds`;
+- each of the nine negative controls exits 12 and violates **exactly** its
+  named invariant;
+- the script reports the complete `.cfg` registry (`123 configs executed, 0
+  Java` at the time of writing) and all other TLA+ models still pass.
+- For the Lean twin:
+  `bun run verify:lean && LEAN_BIN=native/lean/.lake/build/bin/prism-kernels LEAN_PARITY_REQUIRED=1 bun run test -- bench/lean-parity.test.ts`
+  passes (cooldown parity vectors included).
+
+Diagnose with native everystate output (no Java):
+
+```bash
+node_modules/.bin/everystate -json -config native/tla/CooldownFixed.cfg native/tla/Cooldown.tla
+node_modules/.bin/everystate -json -config native/tla/CooldownFixed.cfg native/tla/Cooldown.tla -dump projected:cooldownUntil /tmp/cooldown-horizon
+```
+
+`-json` prints one JSON result/counterexample; `-dump projected:VAR FILE`
+writes the reachable state graph merged on `VAR` as JSON.
+
+## If it fails
+
+1. **Read the failing invariant/test name.**
+   - `OorEscalationEscalates` → `computeCooldownForExit` OOR threshold
+     `consecutiveOorExits + 1 >= maxOorCooldownExits` drifted, or
+     `nextOorExitCount` stopped advancing on OOR.
+   - `LowYieldPreservesOorCount` → `nextOorExitCount("low-yield", n)` no longer
+     returns `n` (or the low-yield persistence site writes `0`).
+   - `FeeDensityBandMonotone` → fee-density band inverted/collapsed, floor ≥
+     static normalized instead of guarded, or interpolation/clamp direction
+     drifted in `computeLowYieldCooldownMs`.
+   - `HorizonMergeIsMax` → `buildKillSwitchCooldown` / breaker arm writes
+     desired instead of `Math.max(existing?.cooldownUntil ?? 0, desiredUntil)`.
+   - `ArmNeverShrinksOnReadError` → an arm site catches a failed
+     existing-row read as `null` and merges/writes against it instead of
+     deferring (`readExistingCooldownForArm` in `program-policy.ts` /
+     `live-pool-signals.ts`); the persisted longer horizon is replaced.
+   - `CooldownBlocksEnter` → `checkEnterCooldownGate` no longer skips ENTER
+     when `Date.now() < cooldown.cooldownUntil`.
+   - `CooldownNeverBlocksExit` → a cooldown gate moved above/into the EXIT
+     path (capital protection must remain ungated).
+   - `UnreadableLedgerBlocksEnter` → `checkEnterCooldownGate` treats a failed
+     `getPoolCooldown` read as "no cooldown" instead of rejecting ENTER
+     fail-closed; a readable empty ledger must still permit entry.
+   - A buggy config passing (exit 0) → the model stopped detecting its defect;
+     fix the model/config before trusting green.
+2. **Confirm against real code**, not only the model. Open `engine/cooldown.ts`,
+   `engine/pool-pnl-kill-switch.ts`, and the cited `engine/cycle` cooldown/
+   gate branches; check `Cooldown.tla` still describes them. If behavior changed on purpose, update
+   model + fixed/buggy configs + script registrations + Lean kernels/laws/
+   parity together with the code and state the new promise here.
+3. **Real bug = restore the guard/arithmetic.** Never weaken an invariant,
+   delete a negative control, or lower a Lean law to get green.
+
+## Prove the check still works
+
+The negative controls run on every `verify:tla`. On a scratch edit:
+
+1. Change `nextOorExitCount` to always return 0 (or `existing + 1`) →
+   `bench/cooldown-density.test.ts` fails (`LowYieldPreservesOorCount` class).
+2. Change `buildKillSwitchCooldown` merge from `Math.max(existing, desired)` to
+   `desired` → breaker/kill-switch tests fail (`HorizonMergeIsMax` class).
+3. Swap `feeDensityHighPct`/`lowPct` scaling or invert `minMs`/static →
+   `bench/cooldown-density.test.ts` fails (`FeeDensityBandMonotone` class).
+4. Make an arm site catch a failed existing-row read as `null` again →
+   `bench/cooldown-read-failure.test.ts` fails (`ArmNeverShrinksOnReadError`
+   class: a write fires and the seeded longer horizon shrinks).
+5. Revert and re-run the command above.
+
+A check you have never seen fail proves nothing.
+
+## Scope and limits
+
+- **Modeled (TLA+)**: single pool, bounded clock 2, bounded closes 3, OOR
+  count 0..3, loss streak/trailing sum outcomes code 0/1/2 with
+  `RealLoss=60`/`RealWin=100`, `MaxConsecLosses=2`, trailing threshold -150,
+  breaker/kill-switch arms, exit cooldown horizon merge (`mergePoolCooldown`),
+  read-failure arms at every arm site (fixed: defer with the persisted
+  horizon untouched; `ArmOnReadErrorBug`: write desired over a horizon
+  seeded by `SeedExistingCooldown` before the outage),
+  density classes {low, mid, high} with Static=100 / Floor=40 / mid=70,
+  ENTER/EXIT attempts, failed closed-ledger read (`LedgerReadError`) and
+  ghost violation flags. Detection rules are modeled by updating the
+  streak/sum on priced closes and scanning; the real
+  `findConsecutiveLossTrips`/`findPoolPnlKillSwitchTrips` array/sort/NULL-filtering
+  logic is covered by TS tests.
+- **Modeled (Lean, pure)**: `computeCooldownForExit` OOR/low-yield integer
+  kernels, `nextOorExitCount`, `mergePoolCooldown` horizon/count max merges,
+  density monotonicity/bounds, consecutive-loss streak/trip/provenance laws;
+  exact-division parity vectors against the real TS functions (floor division
+  = documented cent/ms quantization band).
+- **Not modeled**: DB persistence (`pool_cooldowns` UPSERT), wall-clock
+  timestamps vs cycle abstraction, the in-process fail-closed latch set
+  (`poolCooldownWriteFailures`) and its clear-on-success/covering-row
+  transitions, `MIN_REENTRY_COOLDOWN_MS` churn throttle
+  exact duration (every-exit cooldown), TP re-arm, rotation arms, hourly/daily
+  drawdown pauses, and multi-pool concurrency. Covered by
+  `bench/property-cooldown.test.ts`, `bench/cooldown-density.test.ts`,
+  `bench/oor-cooldown-rotation.tear.ts`, `bench/pool-pnl-kill-switch.test.ts`,
+  `bench/cooldown-read-failure.test.ts`, and
+  `bench/exit-cooldown-write-failure.test.ts`.
+
+## Coverage record
+
+| Covered files | Covered symbols |
+| --- | --- |
+| `native/tla/Cooldown.tla` | `RecordOorExit`, `LowYieldExit`, `RecordPricedClose`, `BreakerScan`, `KillSwitchScan`, `ArmCooldown`, `SeedExistingCooldown`, `OorExitOnReadError`, `LowYieldExitOnReadError`, `ArmCooldownOnReadError`, `AttemptEnter`, `AttemptExit`, `Tick`; invariants `OorEscalationEscalates`, `LowYieldPreservesOorCount`, `FeeDensityBandMonotone`, `HorizonMergeIsMax`, `ArmNeverShrinksOnReadError`, `CooldownBlocksEnter`, `CooldownNeverBlocksExit`, `UnreadableLedgerBlocksEnter`, `TypeInvariant` |
+| `native/tla/Cooldown*.cfg` | three fixed + nine negative-control constant sets (including `CooldownExitHorizonBuggy.cfg`, `CooldownReadFailBuggy.cfg`) |
+| `scripts/tla-verify.sh` | registration, `run_must_pass`/`run_must_fail`, `.cfg` registry completeness check |
+| `engine/cooldown.ts` | `computeCooldownForExit`, `computeLowYieldCooldownMs`, `nextOorExitCount`, `mergePoolCooldown`, `ExitCooldownConfig` |
+| `engine/cycle/live-pool-signals.ts` | `resolveExitCooldown` (exit cooldown writes merged via `mergePoolCooldown`), `readExistingCooldownForArm` (defer on read error + fail-closed latch) |
+| `engine/pool-pnl-kill-switch.ts` | `findConsecutiveLossTrips`, `findPoolPnlKillSwitchTrips` |
+| `engine/cycle/program-policy.ts` | reviewed target: `buildKillSwitchCooldown`, `armTrailingPnlCooldowns`, `armConsecutiveLossCooldowns`, `readExistingCooldownForArm`, `classifyExitCooldownTrigger`, `resolveFeeDensityPerDay` |
+| `engine/cycle/live-entry-gates.ts`, `engine/risk-service.ts` | reviewed target: `checkEnterCooldownGate` (read-failure and write-failure fail-closed), EXIT precedence gate 1 |
+| `native/lean/PrismFormal/Kernels.lean`, `Laws.lean`, `native/lean/Main.lean`, `bench/lean-parity.test.ts` | `cooldown_low_yield_ms`, `cooldown_ms`, `next_oor_exit_count`, `cooldown_merge_until`, `cooldown_merge_oor_count`, `consec_streak`, `consec_trip` + laws + parity |
+| `bench/cooldown-density.test.ts`, `bench/property-cooldown.test.ts`, `bench/pool-pnl-kill-switch.test.ts`, `bench/cooldown-read-failure.test.ts`, `bench/exit-cooldown-write-failure.test.ts` | real-code companion tests (not formal) |
+
+Last confirmed in sync at commit: `2d26213` (targeted recheck after rebasing
+onto `00ca377`: all twelve Cooldown everystate configs pass/fail as
+registered, targeted cooldown vitest suites green, lint + docs audit green;
+full `verify:tla` / Lean parity not re-run for that change).
+
+Move that commit forward only after re-running `bun run verify:tla` (and the
+Lean parity command) — or, for a cooldown-scoped change, the targeted
+Cooldown configs plus the cooldown TS suites, recording which ran — and
+reading `Cooldown.tla` against the cited cooldown/breaker code to confirm
+the model still describes it. If a trigger, density rule, horizon merge,
+ledger-read failure rule, or counter persistence changes, update the model,
+Lean kernels/laws/parity, and a negative control first.
+
+For bringing this back in line after changes that did not recheck it, use the
+user-level `/maintain-formal-verification-skill` skill.

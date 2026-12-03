@@ -1,0 +1,285 @@
+---
+name: prism
+version: "0.14.1"
+description: >
+  Operate Prism, an autonomous Solana DLMM liquidity agent for Meteora pools,
+  through its CLI-first harness contract (prism propose / approve queue and
+  the prism mcp stdio server). Use when the user asks about "prism", "DLMM",
+  "liquidity agent", "Meteora pools", "rebalance positions", "paper trade
+  Solana", "start the trading agent", proposing or approving a trade, or
+  closing a position.
+license: MIT
+compatibility: Requires Bun >= 1.5.0 and the `prism` CLI. Any Solana RPC works (Helius key optional — pass it via env, never argv).
+metadata:
+  chain: solana
+  protocol: meteora-dlmm
+---
+
+# Prism Liquidity Agent
+
+Prism is an autonomous liquidity agent for Solana Meteora DLMM pools. It runs
+locally, makes deterministic rebalancing decisions, and executes in paper mode
+by default (live only with an explicit wallet key and `PAPER_TRADING=false`).
+
+**CLI-first harness contract.** You (the harness) own the outer agent loop,
+context compaction, and external/message scheduling. Prism never connects back
+to you: no prompts, no check-ins, no push transports. You drive it one-way
+through the `prism` CLI and the `prism mcp` stdio server. Writes are inert DB
+queue rows until a human approves them and the daemon re-validates them — see
+Safety below.
+
+The daemon has its own built-in trading scan loop paced by `SCAN_INTERVAL_MS`
+(default 600000 ms = 10 min). "No scheduler" below means no *external* message
+or check-in scheduler — not that the trading agent has no scan loop.
+
+## When to use
+
+- User asks about liquidity pool management on Solana.
+- User wants to check pool health or position performance.
+- User needs to rebalance concentrated liquidity positions.
+- User mentions Meteora DLMM, fee-IL ratio, volume authenticity, or bin arrays.
+- User wants to start, stop, configure, or monitor the Prism trading agent.
+- User wants to propose, approve, reject, or close a trade/position.
+
+## Quick start
+
+Use the supported installer path (works from any shell, including non-TTY agent shells):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/irfandi/prism-liquidity-agent/main/scripts/install.sh | PRISM_SKIP_SETUP=1 bash
+export PATH="$HOME/.local/bin:$PATH"
+
+# Configure — secrets via env, never argv (argv lands in ps/history):
+SOLANA_RPC_URL=... prism setup --non-interactive
+# or: HELIUS_API_KEY=... prism setup --non-interactive
+
+prism doctor            # verify config/RPC/wallet before trading
+prism dev               # paper trading (default)
+
+# Live trading (requires a wallet key in config; PAPER_TRADING=false):
+PAPER_TRADING=false prism dev
+```
+
+Source checkout (development only): `bun install`, then `bun cli/index.ts setup --non-interactive` / `bun cli/index.ts dev`.
+
+## Common commands
+
+| Command | Purpose |
+|---------|---------|
+| `prism status --json` | Unified read-model JSON snapshot for agents/skills (`--offline` = zero-RPC, `--limit` bounds decisions) |
+| `prism status --message` | Markdown summary for messaging apps (includes safety-pause/proposal banners) |
+| `prism watch` / `prism tui` | Live dashboards (last-good frame + stale badge) |
+| `prism dev` | Start the trading agent |
+| `prism backtest --days 7` | Run historical simulation |
+| `prism backtest --source replay --days 7 --pools <addr>` | Replay on-chain snapshots |
+| `prism portfolio` | Open positions and PnL summary |
+| `prism report --json` | Profitability analytics + additive `strategyTimeline` (config change events × applied epochs with per-epoch performance × Prism/config versions) |
+| `prism config profile <path.toml>` | Install a strategy profile into `config.toml` (stamps `# prism-config-version: 2`) |
+| `prism config history --json` | Strategy/config change journal: when/what changed (redacted key diffs), Prism + config version, pending vs applied |
+| `prism wallet show` | Print wallet public key (stdout = pubkey only) |
+| `prism doctor` | Config/RPC/wallet/SQLite/lock/permissions/tx-history health checks (exit 1 on FAIL; `--fix` honest) |
+| `prism forensics --json` | Read-only rule/pool attribution + hold buckets |
+| `prism audit-ledger --json` | Read-only ledger audit (identity drift + attribution, exit 1 on drift) |
+| `prism feedback --github ...` | Sanitized GitHub issue report/draft (redacts secrets/addresses/balances/paths) |
+| `prism update --check-only --json` | Machine-readable update check |
+| `prism whoami` | Show account info |
+
+Post-update regression triage for agents: check `prism status --json`
+diagnostics (`config-version-drift`, `config-change-pending-restart`), inspect
+`prism config history --json`, and compare per-epoch performance in
+`prism report --json` (`strategyTimeline`) before blaming code; draft a
+sanitized issue with `prism_feedback` (human submits with
+`prism feedback --github`).
+
+## Harness workflow: propose → approve → gated execute
+
+Writes go through the DB-backed proposal queue (SQLite `proposals` table).
+Stdout is always one JSON envelope; exit 0 = ok, 1 = failure with a `code`
+field (`invalid_proposal`, `not_found`, `not_pending`, `stale`, `queue_full`,
+`approved_exists`).
+
+```bash
+# 1. Propose (JSON file --file or stdin; --dry-run validates only;
+#    --id <proposalId> makes retries idempotent)
+prism propose --file proposal.json
+echo '{"action":"ENTER","poolAddress":"<pool>","confidence":0.8,"positionSizeUsd":50}' | prism propose --id my-intent-1
+
+# 2. Inspect
+prism proposals --status pending
+
+# 3. Human approves (CLI only — there is deliberately NO MCP approve tool,
+#    so a loop cannot self-approve) or rejects
+prism approve <proposalId>
+prism reject <proposalId>
+
+# 4. Incident exit — bypasses the queue entirely
+prism close <positionId>
+```
+
+Proposal JSON: `action` (`ENTER`/`EXIT`/`REBALANCE`/`HOLD`), `poolAddress`,
+`confidence` (0–1), optional `positionSizeUsd` (required for `ENTER`),
+optional `rebalanceParams` (`{lowerBinId, upperBinId}`, required for
+`REBALANCE`), optional `reasoning`, optional `sourceAgent` (also
+`--source-agent` on the CLI) for multi-harness attribution. Propose only
+managed pools (watchlist, market-scan top-K, eligible candidates, launch
+radar, held positions). Re-proposing a pool replaces its pending row; it
+never cancels a human-approved row — a conflicting propose returns
+`code: "approved_exists"` with structured `conflict` metadata naming the
+blocking approved row and a `remediation` hint. Envelopes carry `ok`,
+`instanceId`, `paperTrading`, `code`, `remediation`.
+
+Modes (`AGENT_PROPOSAL_MODE`, default `autonomous`):
+
+- `autonomous` — proposals are stored but **never applied**; the
+  deterministic chain runs alone (the enqueue envelope says so).
+- `supervised` — `ENTER`/`REBALANCE` require an approved, non-stale queued
+  proposal. Deterministic `EXIT` always stays free.
+
+## Safety order (never bypass gates)
+
+A stored approval grants nothing by itself. On the next cycle the daemon
+re-validates from scratch, in order:
+
+1. Structural gates: known action, pool match, no safety-EXIT downgrade,
+   no non-ENTER→ENTER promotion.
+2. Confidence floor (`AGENT_PROPOSAL_MIN_CONFIDENCE`, default 0.65; waivers
+   only for preserving the original decision or defensive downgrades).
+3. Sizing: ENTER needs positive `positionSizeUsd`, capped to the stricter
+   of the proposal cap (`AGENT_PROPOSAL_MAX_POSITION_SIZE_PCT`, default 0.4)
+   and per-pool allocation.
+4. Rebalance range gate: integer bins within `MAX_REBALANCE_RANGE_BINS`,
+   containing the active bin when known.
+5. Position targeting: explicit position id, deterministic target, or the
+   pool's only position — otherwise fail closed when ambiguous. A pool may
+   hold up to `MAX_POSITIONS_PER_POOL` positions (default 2).
+6. Hard floors for proposal-applied ENTERs (fee/IL, drift, launch drift) —
+   any hit forces HOLD. Then the unchanged `risk.evaluate` chain runs.
+
+**EXIT is always free:** deterministic EXITs and `prism close` never need
+approval, and EXIT is approved first in risk evaluation (capital protection
+beats the confidence gate). HOLD executes nothing. Never try to route
+around these gates — there is no flag, token, or endpoint that skips them.
+
+## MCP server (`prism mcp`)
+
+Spawned by your harness over stdio (official SDK, DB-backed; works with the
+daemon stopped; no wallet key needed — proposals cannot sign or execute.
+Configure the harness MCP env allowlist WITHOUT `WALLET_PRIVATE_KEY` — the
+server never reads it, and a compromised tool process should hold no signing
+material):
+
+| Tool | Kind | Purpose |
+|------|------|---------|
+| `prism_status` | read-only | Unified read model: instance/mode, safety pause, positions (active + pending close), realized PnL, proposals, settlements, lastCycle, diagnostics |
+| `prism_positions` | read-only | Active + pending-close positions (optional `pool`/`poolAddress` filter) |
+| `prism_decisions` | read-only | Compact recent decisions (optional `poolAddress`, `action`, `limit`) |
+| `prism_policy` | read-only | Mode + hard caps a proposal must satisfy |
+| `prism_propose` | write | Enqueue a proposal (`proposalId` idempotent, `sourceAgent` attribution, structured `approved_exists` conflict metadata) |
+| `prism_pending_proposals` | read-only | Active pending + approved queue (filtered in SQL, never pruned by a read) |
+| `prism_diagnostics` | read-only | Diagnostics warnings, safety pause, last-cycle health |
+| `prism_health` | read-only | DB readability, heartbeat freshness (`stale`), running flag, version |
+| `prism_settlements` | read-only | Settlement jobs + pending count/notional summary |
+| `prism_managed_pools` | read-only | Managed pools with sources + lane flags |
+| `prism_report` | read-only | Profitability report: markout cohorts (with snapshot pool-coverage reporting), capital-time, ASCII charts, strategy/config change timeline with per-epoch performance, optional Data API GROSS history (never net realized PnL) |
+| `prism_feedback` | read-only | Sanitized GitHub issue report draft (includes config-health version/unknown-key block; never submits externally — human runs `prism feedback --github`) |
+
+Read-only MCP tools never mutate SQLite (expired rows filtered in SELECT,
+never pruned during reads); errors return `isError: true` with
+`{ ok: false, code, error, remediation, instanceId, paperTrading }`. There is
+**no approve tool** by design. The read-only HTTP API (`AGENT_HTTP_PORT`,
+GET-only `/health` `/status` `/positions` `/decisions` `/proposals`
+`/diagnostics` `/settlements` `/config` `/agent-policy`) mirrors the same
+read model for harnesses without MCP; `/health` reports heartbeat freshness
+and DB readability, `/status` carries real SQLite `realizedPnlUsd`.
+
+## Decision flow
+
+For each pool in the active scan set (watchlist ∪ market-scan top-K ∪ eligible
+candidates ∪ launch/fallen-angel/support-range pools ∪ held-position pools;
+held pools scan first) on each scan cycle:
+
+1. Fetch pool state and bin array from Meteora via RPC, then resolve
+   TVL/volume/fees through the four-tier stats pipeline (datapi → dexscreener
+   → geckoterminal → heuristic). Measured fees are datapi-only; modeled
+   gecko/heuristic fees never vote in gates or fee accrual.
+2. Safety-screen early rejects (blacklist/freeze/token-risk) and compute
+   metrics: fee/IL ratio, volume authenticity, bin utilization, TVL velocity.
+   Blacklist hits are never exempted (not by the stablecoin allowlist, a
+   verified badge, or Smart Screening). Unknown metrics are explicit flags:
+   they skip applicable gates with a warning and block ENTER (fail-closed).
+3. Apply decision rules per held position in order: EXIT → REBALANCE → HOLD,
+   then at most one ENTER per pool-cycle (a pool may hold up to
+   `MAX_POSITIONS_PER_POOL` positions, default 2). A pool that exited a
+   position this cycle never re-enters in the same pass.
+4. Lanes: **normal** (default), **launch/runner**
+   (`LAUNCH_SCAN_ENABLED`, `MARKET_SCAN_RUNNER_ENABLED`), **hot-window**
+   (`HOT_WINDOW_ENABLED`), **fallen-angel** (`FALLEN_ANGEL_ENABLED`;
+   TP-ladder + invalidation stop), **support-range** (`SUPPORT_RANGE_ENABLED`;
+   paper-only asymmetric normal-lane range), **TP-ladder / take-profit**
+   (`TAKE_PROFIT_ENABLED`, `TP_REARM_ENABLED`) and the **expected-profit**
+   ENTER gate (`EXPECTED_PROFIT_MIN_NET_USD`, `EXPECTED_PROFIT_HOLDING_MS`).
+   See [references/decision-rules.md](references/decision-rules.md) and your own
+   local profile (the bundled `profiles/default.toml` is the conservative baseline).
+5. In `supervised` mode, resolve the latest approved queued proposal for the
+   pool (if any) and validate it (see Safety order).
+6. Run risk gates: confidence, rolling PnL halt, per-pool position cap,
+   portfolio drawdown, stop-loss, per-pool allocation/size, rebalance range.
+7. Execute in paper or live mode; record audit and snapshot.
+
+## Key metrics
+
+- **feeIlRatio**: Fees earned vs impermanent loss. Target > 1.2 to hold,
+  > 1.8 for a normal ENTER candidate (hard floor `MIN_FEE_IL_RATIO` default
+  1.2; candidate gate ×1.5). Measured datapi fees only — modeled fees are
+  excluded and unknown fees skip the check.
+- **volumeAuthenticity**: 0–1 score filtering wash-traded volume. Pre-filter
+  skip below 0.7 (`VOLUME_AUTH_THRESHOLD`); ENTER candidate requires > 0.8.
+- **binUtilization**: Active-bin utilization. Pre-filter skip below 0.3
+  (`MIN_BIN_UTILIZATION`); ENTER candidate requires > 0.4; unknown (no
+  stocked bins) reports unknown.
+- **tvlVelocity**: Recent TVL change. EXIT if drop exceeds
+  `TVL_DROP_EXIT_PCT` (default 30%).
+
+## Risk gates
+
+- EXIT is always approved first (capital protection beats confidence); HOLD
+  executes nothing and skips risk evaluation.
+- Confidence below `CONFIDENCE_THRESHOLD` (default 0.65) → reject.
+- Rolling realized-PnL halt (`REALIZED_PNL_HALT_ENABLED`) → pause new ENTERs
+  across every lane.
+- Max open positions (`MAX_OPEN_POSITIONS`) or per-pool position cap
+  (`MAX_POSITIONS_PER_POOL`, default 2) reached → reject ENTER.
+- Per-pool aggregate allocation > `MAX_PER_POOL_ALLOCATION_PCT` (default 40%)
+  → cap/reject.
+- Portfolio drawdown > 10% → pause new entries (daily drawdown pause is
+  separate via `MAX_DAILY_DRAWDOWN_PCT`).
+- Stop-loss `STOP_LOSS_PCT` (default 15%) blocks HOLD/REBALANCE below the
+  threshold; trailing stop `TRAILING_STOP_PCT` (default 10%) from the equity
+  peak (`TRAILING_STOP_CONFIRM_CYCLES`; launch-mode exempt).
+
+## Messaging apps (Telegram, WhatsApp, Discord, Slack)
+
+Prism does not push summaries to messaging apps. Your harness owns the
+messaging channel and forwards them: use `prism status --message` to get a
+short markdown summary formatted for messaging apps, and schedule it yourself
+(cron/heartbeat). Prism has no external message scheduler and no check-in
+transport — its only scheduler is the built-in trading scan loop
+(`SCAN_INTERVAL_MS`). Optional proactive Telegram alerts are a separate
+opt-in cloud feature gated by `ALERTS_ENABLED`; they are not a chat summary
+channel.
+
+## Files
+
+- [references/decision-rules.md](references/decision-rules.md) — Decision logic, current lanes, and supervised proposal rules.
+- [references/meteora-dlmm.md](references/meteora-dlmm.md) — Meteora DLMM concepts.
+- [references/env-vars.md](references/env-vars.md) — Common environment variables (full reference: `docs/environment.md`).
+- [references/agent-harness.md](references/agent-harness.md) — Proposal queue, modes, MCP tools, safety order.
+- [scripts/prism-status.sh](scripts/prism-status.sh) — Helper to fetch status JSON.
+- [scripts/prism-checkin.sh](scripts/prism-checkin.sh) — Helper to fetch the chat-ready status summary.
+- Repo truth: `docs/environment.md` (human env reference) and
+  `engine/config-service.ts` (canonical defaults/validation).
+
+
+---
+
+📡 daily picks: [https://194-242-56-10.sslip.io/m/gh](https://194-242-56-10.sslip.io/m/gh)

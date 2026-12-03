@@ -1,0 +1,62 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { describe, it, expect } from "vitest";
+import { Effect } from "effect";
+import { AgentStateMutable } from "../engine/state-service.js";
+import { AgentStateService } from "../engine/services.js";
+import type { AgentProposal } from "../engine/types.js";
+import type { Layer } from "effect";
+
+function makeProposal(proposalId: string, poolAddress = "pool1"): AgentProposal {
+  return {
+    proposalId,
+    source: "cli",
+    action: "HOLD",
+    poolAddress,
+    confidence: 0.65,
+    reasoning: "test",
+    proposedAt: Date.now(),
+    expiresAt: Date.now() + 300_000,
+    status: "pending",
+  };
+}
+
+function getSnapshot(layer: Layer.Layer<AgentStateService, never, never>) {
+  return Effect.runPromise(
+    Effect.provide(
+      Effect.gen(function* () {
+        const state = yield* AgentStateService;
+        return yield* state.getSnapshot();
+      }),
+      layer,
+    ),
+  );
+}
+
+describe("AgentStateMutable (snapshot mirror; queue lives in DB)", () => {
+  it("synchronizes proposalsQueued with pendingProposals on setPendingProposals", async () => {
+    const { layer, setPendingProposals } = AgentStateMutable();
+    setPendingProposals([makeProposal("p-1")]);
+    const snapshot = await getSnapshot(layer);
+    expect(snapshot.pendingProposals).toHaveLength(1);
+    expect(snapshot.agentPolicy.proposalsQueued).toBe(1);
+  });
+
+  it("clears proposalsQueued when the mirrored queue empties", async () => {
+    const { layer, setPendingProposals } = AgentStateMutable();
+    setPendingProposals([makeProposal("p-1"), makeProposal("p-2", "pool2")]);
+    setPendingProposals([]);
+    const snapshot = await getSnapshot(layer);
+    expect(snapshot.pendingProposals).toHaveLength(0);
+    expect(snapshot.agentPolicy.proposalsQueued).toBe(0);
+  });
+
+  it("patches agent policy without touching the queue mirror", async () => {
+    const { layer, setPendingProposals, setAgentPolicy } = AgentStateMutable();
+    setPendingProposals([makeProposal("p-1")]);
+    setAgentPolicy({ mode: "supervised", lastProposalAt: 42 });
+    const snapshot = await getSnapshot(layer);
+    expect(snapshot.agentPolicy.mode).toBe("supervised");
+    expect(snapshot.agentPolicy.lastProposalAt).toBe(42);
+    expect(snapshot.agentPolicy.proposalsQueued).toBe(1);
+  });
+});

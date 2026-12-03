@@ -1,0 +1,104 @@
+import type { Effect } from "effect";
+import type { SettlementJobRecord } from "../types.js";
+
+/** Settlement finalization, settlement jobs, and fee-claim records. */
+export interface DbSettlementsApi {
+  readonly finalizeSettlementGroup: (input: {
+    readonly positionId: string;
+    readonly realizedPnlUsd: number | null;
+    readonly realizedPnlSol?: number | null;
+    readonly jobIds: ReadonlyArray<string>;
+    readonly finalizedAt: number;
+    readonly signalSnapshotId: number | null;
+    /** Repriced direct-leg USD (from persisted atomics) to persist alongside finalize. */
+    readonly settlementDirectLegProceedsUsd?: number | null | undefined;
+    /**
+     * Settlement actualization: the fully-confirmed group repriced a
+     * non-null booked realized by more than the audit epsilon.
+     * `realizedPnlUsd`/`realizedPnlSol` carry the ACTUAL figures; the db
+     * layer rewrites the EXIT event's modeledCostsUsd to the residual that
+     * keeps the audit identity exact, stamps provenance, and appends a
+     * CLAIM/`settlement_actualized` adjustment event.
+     */
+    readonly settlementActualization?:
+      | {
+          readonly fromUsd: number;
+          readonly toUsd: number;
+          readonly fromSol: number | null;
+          readonly toSol: number | null;
+          readonly residualModeledCostsUsd: number;
+          readonly negativeResidual: boolean;
+        }
+      | undefined;
+  }) => Effect.Effect<void, Error>;
+
+  readonly saveFeeClaim: (claim: {
+    id: string;
+    poolAddress: string;
+    positionPubkey: string;
+    feeX: number;
+    feeY: number;
+    platformFeeX: number;
+    platformFeeY: number;
+    netFeeX: number;
+    netFeeY: number;
+    operatorFeeX?: number;
+    operatorFeeY?: number;
+    netFeesUsd?: number | null | undefined;
+    solPriceUsd?: number | null | undefined;
+    netFeesSol?: number | null | undefined;
+    txSignature: string | null;
+    feeTransferTxSignature: string | null;
+    reportedToApi: boolean;
+    createdAt: number;
+  }) => Effect.Effect<void, Error>;
+
+  readonly getUnreportedFeeClaims: () => Effect.Effect<
+    ReadonlyArray<{
+      id: string;
+      poolAddress: string;
+      positionPubkey: string;
+      feeX: number;
+      feeY: number;
+      platformFeeX: number;
+      platformFeeY: number;
+      txSignature: string | null;
+      feeTransferTxSignature: string | null;
+      createdAt: number;
+    }>,
+    Error
+  >;
+
+  readonly markFeeClaimReported: (id: string) => Effect.Effect<void, Error>;
+
+  /**
+   * Atomic claim/lease for one settlement job (#615): succeeds (true) only
+   * when the job exists, is not terminal, is due (no future retry), and is
+   * unclaimed, claimed by `owner` (renew), or its lease has expired
+   * (`claimExpiresAt <= now`). The single UPDATE is the fence — two workers
+   * racing the same due row cannot both win. Optional on the DbApi surface
+   * (mirrors the AdapterApi optional-op pattern): partial test doubles
+   * without it keep the legacy unclaimed path; DbLive always provides it.
+   */
+  readonly claimSettlementJob?: (input: {
+    readonly id: string;
+    readonly owner: string;
+    readonly now: number;
+    readonly leaseExpiresAt: number;
+  }) => Effect.Effect<boolean, Error>;
+
+  /** Release a claim only when `owner` still holds it (fenced no-op otherwise). */
+  readonly releaseSettlementJobClaim?: (input: {
+    readonly id: string;
+    readonly owner: string;
+  }) => Effect.Effect<void, Error>;
+
+  readonly saveSettlementJob: (job: SettlementJobRecord) => Effect.Effect<void, Error>;
+
+  readonly getSettlementJob: (id: string) => Effect.Effect<SettlementJobRecord | null, Error>;
+
+  readonly listSettlementJobs: (
+    walletAddress: string,
+    agentInstanceId: string,
+  ) => Effect.Effect<ReadonlyArray<SettlementJobRecord>, Error>;
+}

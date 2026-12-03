@@ -1,0 +1,185 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { Command } from "commander";
+import { showCommand } from "./lib/config-show.js";
+import { profileCommand } from "./lib/config-profile.js";
+import { getCommand, listCommand, setCommand, unsetCommand } from "./lib/config-settings.js";
+import { formatMigrateReport, MigrateRefusedError, runMigrate } from "./lib/config-migrate.js";
+import { runRollback } from "./lib/config-rollback.js";
+import { configHistoryCommand, recordConfigHistoryViaCli } from "./lib/config-history.js";
+
+export {
+  isKnownConfigKey,
+  nearestKnownKey,
+  layerFileFor,
+  entryCapShowWarning,
+  fallenAngelShowWarning,
+  type ShowRow,
+  type ShowProvenance,
+} from "./lib/config-layers.js";
+export {
+  YAML_PROFILE_REFUSAL,
+  PAPER_ONLY_PROFILE_KEYS,
+  resolveProfilePath,
+  listBundledProfiles,
+  isDraftProfile,
+  validateProfileValues,
+  diffProfileValues,
+  runProfileInstall,
+  type ProfileInstallOptions,
+  type ProfileInstallResult,
+} from "./lib/config-profile.js";
+export { clampMessage } from "./lib/config-settings.js";
+export {
+  buildMigratePlan,
+  serializeMigratedEnv,
+  serializeMigratedToml,
+  MigrateRefusedError,
+  runMigrate,
+  formatMigrateReport,
+  type MigrateInventoryEntry,
+  type MigrateMove,
+  type MigratePlan,
+  type MigrateBuild,
+  type MigrateOptions,
+  type MigrateReport,
+} from "./lib/config-migrate.js";
+export {
+  listConfigBackups,
+  runRollback,
+  type ConfigBackupGroup,
+  type RollbackReport,
+} from "./lib/config-rollback.js";
+export {
+  configHistoryCommand,
+  formatConfigHistory,
+  readConfigHistoryViaCli,
+  recordConfigHistoryViaCli,
+} from "./lib/config-history.js";
+
+/**
+ * `prism config` — inspect and edit layered config.
+ *
+ * Precedence is env > .env > config.toml > DB > defaults. `.env` holds
+ * secrets/RPC only; non-secret tuning lives in config.toml; DB-settable
+ * toggles can also be written with `prism config set`.
+ *
+ * Only keys in the `DB_CONFIG_KEYS` allowlist are DB-settable — secrets,
+ * wallet keys, RPC URLs and paths are never stored there.
+ */
+
+interface MigrateActionOpts {
+  dryRun?: boolean;
+  from?: string;
+  json?: boolean;
+  force?: boolean;
+  acknowledgeBreaking?: boolean;
+  rollback?: boolean | string;
+}
+
+function printRollbackReport(report: Awaited<ReturnType<typeof runRollback>>, json: boolean): void {
+  if (json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else if (report.dryRun) {
+    console.log(
+      `Dry-run rollback: would restore backup set ${report.timestamp}:\n${report.restored.map((r) => `  ${r.from} -> ${r.to}`).join("\n")}`,
+    );
+  } else {
+    console.log(
+      `Rolled back to backup set ${report.timestamp} (config version ${report.version ?? "unknown"}). Safety backups: ${report.safetyBackups.join(", ") || "(none)"}`,
+    );
+    for (const r of report.restored) console.log(`  ${r.from} -> ${r.to}`);
+  }
+}
+
+async function handleMigrateAction(opts: MigrateActionOpts): Promise<void> {
+  try {
+    if (opts.rollback !== undefined) {
+      const report = runRollback({
+        timestamp: opts.rollback === true || opts.rollback === false ? undefined : opts.rollback,
+        dryRun: opts.dryRun === true,
+      });
+      printRollbackReport(report, opts.json === true);
+      if (opts.dryRun !== true) {
+        await recordConfigHistoryViaCli({ source: "config-migrate", label: "rollback" });
+      }
+      return;
+    }
+    const report = runMigrate({
+      from: opts.from,
+      dryRun: opts.dryRun === true,
+      force: opts.force === true,
+      acknowledgeBreaking: opts.acknowledgeBreaking === true,
+    });
+    console.log(formatMigrateReport(report, { json: opts.json === true }));
+    if (report.alreadyMigrated) console.log("Already migrated.");
+    if (report.applied) {
+      await recordConfigHistoryViaCli({
+        source: "config-migrate",
+        label: `config v${report.plan.fromVersion} -> v${report.plan.toVersion}`,
+      });
+    }
+  } catch (err) {
+    if (err instanceof MigrateRefusedError) {
+      console.error(err.message);
+      process.exitCode = 2;
+      return;
+    }
+    console.error(`Migration failed: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  }
+}
+
+const migrateCommand = new Command("migrate")
+  .description(
+    "Migrate legacy .env-pin config to the layered system (.env secrets + config.toml tuning)",
+  )
+  .option(
+    "--dry-run",
+    "Print the plan only — write nothing (always allowed, even for breaking paths)",
+  )
+  .option(
+    "--from <path>",
+    "Inventory this .env/.toml/.yaml file instead of the active config files",
+  )
+  .option("--json", "Machine-readable plan JSON (secret values never included)")
+  .option("--force", "Apply despite plan warnings")
+  .option(
+    "--acknowledge-breaking",
+    "Human acknowledgement for a breaking migration path (flag-only; agents must not pass silently)",
+  )
+  .option(
+    "--rollback [<timestamp>]",
+    "Restore timestamped config backups (latest complete pair by default)",
+  )
+  .addHelpText(
+    "after",
+    `
+Old -> new:
+  active strategy pins in .env      -> engine defaults (commented block) or config.toml tuning
+  secrets mixed with tuning in .env -> secrets/RPC stay .env (0600), tuning -> config.toml
+  legacy config.yaml (v1)           -> backed up, converted to config.toml, then unlinked
+  unknown/typo keys                 -> quarantined (listed, never carried over)
+Agents: always --dry-run first and read the plan JSON.
+Exit codes: 0 ok/no-op · 2 refused (needs --acknowledge-breaking, broken chain, or no backup) · 1 other errors.
+Breaking paths require a human to run: prism config migrate --acknowledge-breaking`,
+  )
+  .action((opts: MigrateActionOpts) => handleMigrateAction(opts));
+
+export const configCommand = new Command("config")
+  .description(
+    "Inspect or edit config (precedence: env > .env > config.toml > DB > defaults; secrets stay in .env)",
+  )
+  .addHelpText(
+    "after",
+    `
+Opt-in lanes FALLEN_ANGEL / HOT_WINDOW / LAUNCH / RUNNER are profile-selected
+only — enable via a profile or MARKET_SCAN_*/LAUNCH_* flags, never by default.`,
+  )
+  .addCommand(showCommand)
+  .addCommand(profileCommand)
+  .addCommand(listCommand)
+  .addCommand(getCommand)
+  .addCommand(setCommand)
+  .addCommand(unsetCommand)
+  .addCommand(migrateCommand)
+  .addCommand(configHistoryCommand);

@@ -1,0 +1,1343 @@
+#!/usr/bin/env bun
+/**
+ * Agent-facing documentation auditor.
+ *
+ * The rule this enforces: prose that restates code must either be deleted or
+ * backed by a check. This script is the check half. It inventories every
+ * agent-facing markdown file and verifies the mechanically checkable claims
+ * they make:
+ *
+ *   - repo paths mentioned in backticks exist
+ *   - `bun run <script>` commands exist in package.json
+ *   - environment variables mentioned in backticks are read somewhere in the
+ *     source tree (whole-token match, or explicitly external:
+ *     OS/CI/Cloudflare/Telegram)
+ *   - `prism <command>` / `prism <command> <subcommand>` tokens in code spans
+ *     and fenced blocks name commands that exist in cli/*.ts
+ *   - numeric values in `.env.example` match the `validatedNumber` defaults
+ *     in engine/config-service.ts for keys present in both
+ *   - one source of truth for root instructions (CLAUDE.md and GEMINI.md are
+ *     relative symlinks to AGENTS.md)
+ *   - active docs (AGENTS.md, skills/**, docs/*.md) do not reference removed
+ *     Effect v3 APIs (Context.Tag, Effect.catchAll, Effect.catchAllCause)
+ *   - the public repo ships exactly one bundled profile
+ *     (profiles/default.toml); tuned/user-owned profiles live outside the repo
+ *   - no two agent docs ship byte-identical content under different names
+ *   - every explicit env-only config key (ENV_ONLY_CONFIG_KEYS in
+ *     engine/config/fields.ts) is documented as env-only in
+ *     docs/environment.md (refused from config.toml/profiles/DB)
+ *
+ * Usage:
+ *   bun run scripts/docs-audit.ts          # inventory + violations
+ *   bun run scripts/docs-audit.ts --json   # machine-readable report
+ *   bun run scripts/docs-audit.ts --quiet  # violations only, exit code
+ *
+ * Exit code 1 means a doc makes a claim the repo no longer supports. Fix the
+ * doc (or the allowlist entry, with a reason) instead of deleting the check.
+ */
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+
+// ─── Scope ────────────────────────────────────────────────────────────────────
+
+/** Agent-facing text: instructions, skills, harness docs. Design docs count too. */
+const DOC_GLOBS = [
+  "*.md",
+  "*.mdc",
+  "docs/**/*.md",
+  "skills/**/*.md",
+  ".agents/**/*.md",
+  ".opencode/**/*.md",
+  "marketplaces/**/*.md",
+  "packages/**/*.md",
+  "mcp-server/**/*.md",
+  "cloudflare/**/*.md",
+  "native/**/*.md",
+];
+
+type DocKind = "agent-instructions" | "skill" | "architecture-spec" | "history" | "reference";
+
+interface DocEntry {
+  readonly path: string;
+  readonly bytes: number;
+  readonly kind: DocKind;
+  readonly sha256: string;
+}
+
+const hasPrefix = (prefixes: readonly string[]) => (path: string) =>
+  prefixes.some((prefix) => path.startsWith(prefix));
+
+const KIND_RULES: ReadonlyArray<readonly [(path: string) => boolean, DocKind]> = [
+  [
+    (path) => path === "AGENTS.md" || path === "CLAUDE.md" || path === "GEMINI.md",
+    "agent-instructions",
+  ],
+  [hasPrefix(["skills/", ".agents/", ".opencode/", "marketplaces/"]), "skill"],
+  [(path) => path === "CHANGELOG.md", "history"],
+  [(path) => path.startsWith("docs/") || path === "ARCHITECTURE.md", "architecture-spec"],
+];
+
+function classify(path: string): DocKind {
+  return KIND_RULES.find(([matches]) => matches(path))?.[1] ?? "reference";
+}
+
+function trackedDocs(): string[] {
+  const out = execFileSync("git", ["ls-files", "-z", ...DOC_GLOBS], { encoding: "utf8" });
+  return [...new Set(out.split("\0").filter((f) => f.length > 0 && existsSync(f)))].sort();
+}
+
+function inventory(): DocEntry[] {
+  return trackedDocs().map((path) => {
+    const content = readFileSync(path);
+    return {
+      path,
+      bytes: content.byteLength,
+      kind: classify(path),
+      sha256: createHash("sha256").update(content).digest("hex"),
+    };
+  });
+}
+
+// Variables owned by the OS / CI / deploy targets rather than this codebase.
+// Keep this list small and justified: an entry here is a claim that the engine
+// never reads the variable.
+const EXTERNAL_ENV = new Set([
+  "CI",
+  "HOME",
+  "PATH",
+  "NODE_ENV",
+  "GITHUB_OUTPUT",
+  "GITHUB_SHA",
+  "GITHUB_REF",
+  "GITHUB_REPOSITORY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "RUNNER_OS",
+  "VITEST",
+  "CLOUDFLARE_API_TOKEN",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "TELEGRAM_BOT_TOKEN",
+  "TELEGRAM_WEBHOOK_SECRET",
+  "BOT_API_SECRET",
+  "ANTHROPIC_API_KEY",
+  "LEAN_BIN",
+  "BEND_NO_TELEMETRY",
+]);
+
+// Paths that docs legitimately name but that are build outputs, installed
+// artifacts, or examples rather than tracked source.
+const ILLUSTRATIVE_PATH = [
+  /^dist\//,
+  /^node_modules\//,
+  /^logs\//,
+  /^\.env/,
+  /^prism\.db/,
+  /^bench\/tmp-/,
+  /^~?\//,
+  /\/dist\//,
+  /\/your-/,
+  /\/x-service/,
+];
+
+// Names a doc deliberately discusses as NOT existing (e.g. "invented names
+// that appear nowhere"). An entry here must carry its justification.
+const KNOWN_NONEXISTENT_ENV: ReadonlyMap<string, string> = new Map([
+  ["ENTRY_PROBE_VOL_FLOOR", "native/rust/README.md documents it as an invented, unwired candidate"],
+  ["TA_ENTRY_ATR_MULT", "native/rust/README.md documents it as an invented, unwired candidate"],
+  ["LOG_LEVEL", "documented as deliberately ignored: the logger never reads it"],
+]);
+
+// ─── Source facts ────────────────────────────────────────────────────────────
+
+function repoText(): string {
+  const files = execFileSync(
+    "git",
+    [
+      "ls-files",
+      "-z",
+      "engine",
+      "cli",
+      "ops",
+      "bench",
+      "scripts",
+      "cloudflare",
+      "native",
+      "types",
+      "packages",
+    ],
+    { encoding: "utf8" },
+  )
+    .split("\0")
+    .filter(
+      (f) =>
+        // Deleted-but-not-yet-staged files are still in the git index; skip
+        // them instead of crashing (their text must not count as evidence).
+        existsSync(f) &&
+        (f.endsWith(".ts") ||
+          f.endsWith(".tsx") ||
+          f.endsWith(".js") ||
+          f.endsWith(".mjs") ||
+          f.endsWith(".sh") ||
+          f.endsWith(".rs") ||
+          f.endsWith(".lean") ||
+          f.endsWith(".tla")),
+    );
+  return files.map((f) => readFileSync(f, "utf8")).join("\n");
+}
+
+function packageScripts(dir: string): Set<string> {
+  const manifest = `${dir ? `${dir}/` : ""}package.json`;
+  if (!existsSync(manifest)) return new Set();
+  const pkg: { scripts?: Record<string, string> } = JSON.parse(readFileSync(manifest, "utf8"));
+  return new Set(Object.keys(pkg.scripts ?? {}));
+}
+
+// ─── Claim extraction ────────────────────────────────────────────────────────
+
+interface Violation {
+  readonly doc: string;
+  readonly claim: string;
+  readonly reason: string;
+}
+
+const CODE_TOKEN = /`([^`\n]+)`/g;
+
+function escapeRegExp(token: string): string {
+  return token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Whole-token match: `FOO` must not be satisfied by `FOO_BAR` or `X_FOO`. */
+function hasWordToken(text: string, token: string): boolean {
+  return new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(token)}(?![A-Za-z0-9_])`).test(text);
+}
+
+/** Repo-relative source paths docs name in backticks. */
+function pathClaims(text: string): string[] {
+  const claims: string[] = [];
+  for (const match of text.matchAll(CODE_TOKEN)) {
+    const token = (match[1] ?? "").trim();
+    if (
+      !/^(engine|cli|ops|bench|scripts|cloudflare|native|docs|skills|profiles|marketplaces|packages|mcp-server|types|\.github|\.agents|\.opencode)\/[\w./-]+\.(ts|tsx|js|mjs|md|json|sh|toml|yml|yaml|sql|lean|tla|rs)$/.test(
+        token,
+      )
+    )
+      continue;
+    if (token.includes("*") || token.includes("<") || token.includes(">") || token.includes("..."))
+      continue;
+    claims.push(token);
+  }
+  return claims;
+}
+
+function envClaims(text: string): string[] {
+  const claims = new Set<string>();
+  for (const match of text.matchAll(CODE_TOKEN)) {
+    const token = (match[1] ?? "").trim();
+    if (/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(token)) claims.add(token);
+  }
+  return [...claims];
+}
+
+// ─── Checks ─────────────────────────────────────────────────────────────────
+
+function pathViolations(doc: string, text: string): Violation[] {
+  const violations: Violation[] = [];
+  for (const path of pathClaims(text)) {
+    if (existsSync(path) || ILLUSTRATIVE_PATH.some((re) => re.test(path))) continue;
+    violations.push({ doc, claim: path, reason: "path does not exist" });
+  }
+  return violations;
+}
+
+/** Scripts visible at a claim: the doc's package root plus any `cd` scope before it. */
+function scriptsAt(text: string, index: number, base: Set<string>): Set<string> {
+  const before = text.slice(0, index);
+  const cd = [...before.matchAll(/(?:^|[\s(])cd ([\w./-]+)/g)].at(-1)?.[1];
+  if (!cd || !existsSync(`${cd}/package.json`)) return base;
+  return new Set([...base, ...packageScripts(cd)]);
+}
+
+function scriptViolations(doc: string, text: string, base: Set<string>): Violation[] {
+  const violations: Violation[] = [];
+  for (const match of text.matchAll(/bun run ([\w:-]+)(?![\w/.-])/g)) {
+    const script = match[1] ?? "";
+    if (scriptsAt(text, match.index ?? 0, base).has(script)) continue;
+    violations.push({
+      doc,
+      claim: `bun run ${script}`,
+      reason: "script missing from package.json",
+    });
+  }
+  return violations;
+}
+
+function envViolations(doc: string, text: string, source: string): Violation[] {
+  const violations: Violation[] = [];
+  for (const name of envClaims(text)) {
+    if (EXTERNAL_ENV.has(name) || KNOWN_NONEXISTENT_ENV.has(name) || hasWordToken(source, name))
+      continue;
+    violations.push({ doc, claim: name, reason: "env var never referenced in source" });
+  }
+  return violations;
+}
+
+function entryViolations(entry: DocEntry, source: string, tree: CommandTree): Violation[] {
+  // History is a record, not instructions: a removed path in a dated
+  // CHANGELOG entry is expected, while a stale path in AGENTS.md is a defect.
+  if (entry.kind === "history") return [];
+  const text = readFileSync(entry.path, "utf8");
+  const docDir = entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
+  const scripts = new Set([...packageScripts(docDir), ...packageScripts("")]);
+  return [
+    ...pathViolations(entry.path, text),
+    ...scriptViolations(entry.path, text, scripts),
+    ...envViolations(entry.path, text, source),
+    ...prismViolations(entry.path, text, tree),
+  ];
+}
+
+function symlinkViolations(): Violation[] {
+  const violations: Violation[] = [];
+  for (const name of ["CLAUDE.md", "GEMINI.md"]) {
+    let isCorrectSymlink = false;
+    try {
+      isCorrectSymlink = lstatSync(name).isSymbolicLink() && readlinkSync(name) === "AGENTS.md";
+    } catch {
+      isCorrectSymlink = false;
+    }
+    if (isCorrectSymlink) continue;
+    violations.push({
+      doc: name,
+      claim: name,
+      reason: "must be a symlink to AGENTS.md (single source)",
+    });
+  }
+  return violations;
+}
+
+const REMOVED_EFFECT_V3_API: ReadonlyArray<readonly [string, string]> = [
+  ["Context.Tag", "Context.Service"],
+  ["Effect.catchAll", "Effect.catch"],
+  ["Effect.catchAllCause", "Effect.catchCause"],
+];
+
+function isActiveEffectDoc(path: string): boolean {
+  return path === "AGENTS.md" || path.startsWith("skills/") || /^docs\/[^/]+\.md$/.test(path);
+}
+
+function effectV3Violations(entries: DocEntry[]): Violation[] {
+  const violations: Violation[] = [];
+  for (const entry of entries) {
+    if (!isActiveEffectDoc(entry.path)) continue;
+    const text = readFileSync(entry.path, "utf8");
+    for (const [token, replacement] of REMOVED_EFFECT_V3_API) {
+      if (!hasWordToken(text, token)) continue;
+      violations.push({
+        doc: entry.path,
+        claim: token,
+        reason: `removed Effect v3 API — use ${replacement} (Effect v4.2.1)`,
+      });
+    }
+  }
+  return violations;
+}
+
+function duplicateViolations(entries: DocEntry[]): Violation[] {
+  // Byte-identical docs under different names are pure duplication. Symlinks
+  // are the sanctioned dedupe mechanism, not duplication.
+  const byHash = new Map<string, string[]>();
+  for (const entry of entries) {
+    if (lstatSync(entry.path).isSymbolicLink()) continue;
+    byHash.set(entry.sha256, [...(byHash.get(entry.sha256) ?? []), entry.path]);
+  }
+  return [...byHash.values()]
+    .filter((paths) => paths.length > 1)
+    .map((paths) => ({
+      doc: paths.join(", "),
+      claim: "identical content",
+      reason: "duplicate docs",
+    }));
+}
+
+/**
+ * `.env.example` is executable config shipped to users: every assignment
+ * name must be read somewhere in source (or explicitly external), and no
+ * name may be assigned twice. (Assignment VALUES are checked against the
+ * config-service defaults by `envExampleValueViolations`; this gate catches
+ * stale/typo'd/duplicate keys — the drift class that previously shipped six
+ * wrong defaults undetected.)
+ */
+function envExampleViolations(source: string): Violation[] {
+  if (!existsSync(".env.example")) return [];
+  const violations: Violation[] = [];
+  const seen = new Set<string>();
+  for (const line of readFileSync(".env.example", "utf8").split("\n")) {
+    const match = /^([A-Z][A-Z0-9_]*)=/.exec(line.trim());
+    if (!match) continue;
+    const name = match[1] ?? "";
+    if (seen.has(name)) {
+      violations.push({ doc: ".env.example", claim: name, reason: "assigned more than once" });
+      continue;
+    }
+    seen.add(name);
+    if (EXTERNAL_ENV.has(name) || hasWordToken(source, name)) continue;
+    violations.push({
+      doc: ".env.example",
+      claim: name,
+      reason: "env var never referenced in source",
+    });
+  }
+  return violations;
+}
+
+/** Parse a value as a finite number, tolerating `_` separators and quotes. */
+function finiteNumber(raw: string): number | null {
+  const cleaned = raw
+    .trim()
+    .replace(/_/g, "")
+    .replace(/^["']+|["']+$/g, "");
+  if (cleaned.length === 0) return null;
+  const value = Number(cleaned);
+  return Number.isFinite(value) ? value : null;
+}
+
+function configLoaderText(): string {
+  const paths = ["engine/config-service.ts"];
+  if (existsSync("engine/config/sections")) {
+    for (const file of readdirSync("engine/config/sections").sort()) {
+      if (file.endsWith(".ts")) paths.push(`engine/config/sections/${file}`);
+    }
+  }
+  return paths
+    .filter((path) => existsSync(path))
+    .map((path) => readFileSync(path, "utf8"))
+    .join("\n");
+}
+
+/**
+ * Numeric `validatedNumber` defaults from engine/config-service.ts, keyed by
+ * env var name. Whitespace is normalized first so multi-line calls parse;
+ * the captured argument list is `min, default[, max]`, so the default is the
+ * second argument. Non-numeric defaults (identifiers, arithmetic) do not
+ * parse as finite numbers and are skipped — only literal defaults gate.
+ */
+function validatedNumberDefaults(): Map<string, number> {
+  const defaults = new Map<string, number>();
+  const text = configLoaderText();
+  if (text === "") return defaults;
+  const normalized = text.replace(/\s+/g, " ");
+  const call = /validatedNumber\(\s*"([A-Z][A-Z0-9_]*)"\s*,([^)]*)\)/g;
+  for (const match of normalized.matchAll(call)) {
+    const args = (match[2] ?? "").split(",");
+    const value = finiteNumber(args[1] ?? "");
+    if (value !== null) defaults.set(match[1] ?? "", value);
+  }
+  return defaults;
+}
+
+/**
+ * `.env.example` VALUES must agree with the code defaults for numeric keys
+ * present in both: an example that silently documents a different default
+ * than the engine actually uses misleads every operator who copies it.
+ * Commented-out assignments count too — they document the default inline.
+ */
+function envExampleValueViolations(): Violation[] {
+  if (!existsSync(".env.example")) return [];
+  const defaults = validatedNumberDefaults();
+  const violations: Violation[] = [];
+  for (const line of readFileSync(".env.example", "utf8").split("\n")) {
+    const assignment = /^([A-Z][A-Z0-9_]*)=(.*)$/.exec(line.trim().replace(/^#\s*/, ""));
+    if (!assignment) continue;
+    const name = assignment[1] ?? "";
+    const raw = (assignment[2] ?? "").trim();
+    const exampleValue = finiteNumber(raw);
+    const codeDefault = defaults.get(name);
+    if (exampleValue === null || codeDefault === undefined) continue;
+    if (exampleValue !== codeDefault) {
+      violations.push({
+        doc: ".env.example",
+        claim: name,
+        reason: `example value ${raw} differs from config-service default ${String(codeDefault)}`,
+      });
+    }
+  }
+  return violations;
+}
+
+// ─── Profile + config-completeness checks ─────────────────────────────────────
+
+/**
+ * Every env var name config-service actually reads: first string argument of
+ * the loader helpers (`validatedNumber`/`validatedBoolean`/`validatedEnum`)
+ * and of Effect `Config.*` calls. `process.env` meta/test reads (NODE_ENV,
+ * VITEST) and path helpers (PRISM_CONFIG_DIR/PRISM_DATA_DIR, read via
+ * engine/paths.ts rather than a Config loader) are deliberately outside this
+ * extraction scope.
+ */
+function configServiceEnvNames(): Set<string> {
+  const names = new Set<string>();
+  const text = configLoaderText();
+  if (text === "") return names;
+  const loader =
+    /(?:validatedNumber|validatedBoolean|validatedEnum|loadLayeredString|Config\.(?:Boolean|String|Number))\(\s*"([A-Z][A-Z0-9_]*)"/g;
+  for (const match of text.matchAll(loader)) names.add(match[1] ?? "");
+  return names;
+}
+
+interface NumberBounds {
+  readonly min: number | null;
+  readonly max: number | null;
+}
+
+/** `validatedNumber` bounds, sample-parsed like `validatedNumberDefaults`. */
+function validatedNumberBounds(): Map<string, NumberBounds> {
+  const bounds = new Map<string, NumberBounds>();
+  const text = configLoaderText();
+  if (text === "") return bounds;
+  const normalized = text.replace(/\s+/g, " ");
+  const call = /validatedNumber\(\s*"([A-Z][A-Z0-9_]*)"\s*,([^)]*)\)/g;
+  for (const match of normalized.matchAll(call)) {
+    const args = (match[2] ?? "").split(",");
+    bounds.set(match[1] ?? "", {
+      min: finiteNumber(args[0] ?? ""),
+      max: args.length > 2 ? finiteNumber(args[2] ?? "") : null,
+    });
+  }
+  return bounds;
+}
+
+interface ProfileEntry {
+  readonly key: string;
+  readonly rawValue: string;
+}
+
+/** TOML scalar -> audit string: JSON-unquote double-quoted strings, strip single quotes. */
+function tomlProfileValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Object.prototype.toString.call(parsed) === "[object String]") return String(parsed);
+    } catch {
+      // fall through to naive quote stripping
+    }
+  }
+  return trimmed.replace(/^["']|["']$/g, "");
+}
+
+function profileEntries(path: string): ProfileEntry[] {
+  const entries: ProfileEntry[] = [];
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    const match = /^([A-Z][A-Z0-9_]*)\s*=\s*(.+?)\s*$/.exec(line.trim());
+    if (!match) continue;
+    entries.push({ key: match[1] ?? "", rawValue: tomlProfileValue(match[2] ?? "") });
+  }
+  return entries;
+}
+
+function isTrueValue(raw: string): boolean {
+  return raw === "true" || raw === "1";
+}
+
+/**
+ * `<PREFIX>_THRESHOLD*` keys are inert unless a matching `<PREFIX>_ENABLED`
+ * is also set true in the same profile (REALIZED_PNL_HALT_THRESHOLD_USD ->
+ * REALIZED_PNL_HALT_ENABLED, POOL_PNL_KILL_SWITCH_THRESHOLD_USD ->
+ * POOL_PNL_KILL_SWITCH_ENABLED). A trailing `_SOL` segment on the prefix
+ * (REALIZED_PNL_HALT_SOL_THRESHOLD) resolves to the same master switch.
+ * Only candidate switches that config-service actually reads count.
+ */
+function thresholdSwitchCandidates(key: string, envNames: ReadonlySet<string>): string[] {
+  const at = key.indexOf("_THRESHOLD");
+  if (at < 0) return [];
+  const base = key.slice(0, at);
+  const bases = base.endsWith("_SOL") ? [base, base.slice(0, -"_SOL".length)] : [base];
+  return bases.map((p) => `${p}_ENABLED`).filter((candidate) => envNames.has(candidate));
+}
+
+interface ProfileAuditContext {
+  readonly envNames: ReadonlySet<string>;
+  readonly bounds: ReadonlyMap<string, NumberBounds>;
+  readonly byKey: ReadonlyMap<string, string>;
+}
+
+function profileBoundsViolations(
+  path: string,
+  entry: ProfileEntry,
+  bounds: ReadonlyMap<string, NumberBounds>,
+): Violation[] {
+  const value = finiteNumber(entry.rawValue);
+  const b = bounds.get(entry.key);
+  if (value === null || b === undefined) return [];
+  const violations: Violation[] = [];
+  if (b.min !== null && value < b.min) {
+    violations.push({
+      doc: path,
+      claim: entry.key,
+      reason: `value ${entry.rawValue} below validatedNumber min ${String(b.min)}`,
+    });
+  }
+  if (b.max !== null && value > b.max) {
+    violations.push({
+      doc: path,
+      claim: entry.key,
+      reason: `value ${entry.rawValue} above validatedNumber max ${String(b.max)}`,
+    });
+  }
+  return violations;
+}
+
+function profileThresholdViolation(
+  path: string,
+  entry: ProfileEntry,
+  ctx: ProfileAuditContext,
+): Violation[] {
+  const switches = thresholdSwitchCandidates(entry.key, ctx.envNames);
+  if (!entry.key.includes("_THRESHOLD") || switches.length === 0) return [];
+  const enabled = switches.some((s) => isTrueValue(ctx.byKey.get(s) ?? ""));
+  if (enabled) return [];
+  return [
+    {
+      doc: path,
+      claim: entry.key,
+      reason: `threshold without ${switches.join(" or ")}=true in same profile (inert dead knob)`,
+    },
+  ];
+}
+
+function profileEntryViolations(
+  path: string,
+  entry: ProfileEntry,
+  ctx: ProfileAuditContext,
+): Violation[] {
+  if (!ctx.envNames.has(entry.key)) {
+    return [
+      {
+        doc: path,
+        claim: entry.key,
+        reason: "profile key never read by config-service (dead knob)",
+      },
+    ];
+  }
+  return [
+    ...profileBoundsViolations(path, entry, ctx.bounds),
+    ...profileThresholdViolation(path, entry, ctx),
+  ];
+}
+
+function profileViolations(): Violation[] {
+  const violations: Violation[] = [];
+  if (!existsSync("profiles")) {
+    violations.push({
+      doc: "profiles/",
+      claim: "profiles/default.toml",
+      reason:
+        "bundled profile missing — the public repo ships exactly one profile (profiles/default.toml)",
+    });
+    return violations;
+  }
+  const envNames = configServiceEnvNames();
+  const bounds = validatedNumberBounds();
+  const files = readdirSync("profiles")
+    .filter((f) => f.endsWith(".toml"))
+    .sort();
+  // Public/private boundary: exactly one bundled baseline profile ships.
+  // Tuned/user-owned profiles are installed by path from outside the repo
+  // (`prism config profile <path.toml>`) and must never be committed here.
+  if (files.length !== 1 || files[0] !== "default.toml") {
+    violations.push({
+      doc: "profiles/",
+      claim: files.length > 0 ? `profiles/${files.join(", profiles/")}` : "profiles/ (empty)",
+      reason:
+        "public repo ships exactly one bundled profile (profiles/default.toml); keep tuned/user profiles outside the repo",
+    });
+  }
+  for (const file of files) {
+    const path = `profiles/${file}`;
+    const entries = profileEntries(path);
+    const ctx: ProfileAuditContext = {
+      envNames,
+      bounds,
+      byKey: new Map(entries.map((e) => [e.key, e.rawValue])),
+    };
+    for (const entry of entries) {
+      violations.push(...profileEntryViolations(path, entry, ctx));
+    }
+  }
+  return violations;
+}
+
+/**
+ * Env names exempt from the both-files completeness rule. Keep this tight:
+ * an entry is a claim the canonical name is documented elsewhere in the pair.
+ * - TYPESAFEAI_API: legacy alias for TYPESAFE_API_KEY (Jev); the canonical
+ *   key is documented in both files.
+ */
+const CONFIG_DOC_ALLOWLIST: ReadonlyMap<string, string> = new Map([
+  ["TYPESAFEAI_API", "legacy TYPESAFE_API_KEY alias; canonical key documented in both files"],
+]);
+
+function configCompletenessViolations(): Violation[] {
+  const violations: Violation[] = [];
+  const docText = existsSync("docs/environment.md")
+    ? readFileSync("docs/environment.md", "utf8")
+    : "";
+  const exampleText = existsSync(".env.example") ? readFileSync(".env.example", "utf8") : "";
+  for (const name of [...configServiceEnvNames()].sort()) {
+    if (CONFIG_DOC_ALLOWLIST.has(name)) continue;
+    if (!hasWordToken(docText, name)) {
+      violations.push({
+        doc: "docs/environment.md",
+        claim: name,
+        reason: "config-service env var missing from docs/environment.md",
+      });
+    }
+    if (!hasWordToken(exampleText, name)) {
+      violations.push({
+        doc: ".env.example",
+        claim: name,
+        reason: "config-service env var missing from .env.example",
+      });
+    }
+  }
+  return violations;
+}
+
+/**
+ * Explicit env-only keys (the ENV_ONLY_CONFIG_KEYS set in
+ * engine/config/fields.ts) must be documented AS env-only in
+ * docs/environment.md: a value refused from config.toml/profiles/DB by the
+ * loader must not be presented as a plain tuning key an operator can set
+ * in a profile. Secret-shaped/*_URL keys are env-only by classification
+ * and covered by the rows' wording; this gate covers the explicit set
+ * whose env-only-ness is invisible from the key name alone.
+ */
+function envOnlyDocViolations(): Violation[] {
+  const fieldsPath = "engine/config/fields.ts";
+  if (!existsSync(fieldsPath) || !existsSync("docs/environment.md")) return [];
+  const fields = readFileSync(fieldsPath, "utf8");
+  const block = /ENV_ONLY_CONFIG_KEYS[^=]*=\s*new Set\(\[([\s\S]*?)\]\)/.exec(fields);
+  if (block === null) {
+    return [
+      {
+        doc: fieldsPath,
+        claim: "ENV_ONLY_CONFIG_KEYS",
+        reason: "could not parse the explicit env-only key set",
+      },
+    ];
+  }
+  const names = [...(block[1] ?? "").matchAll(/"([A-Z][A-Z0-9_]*)"/g)].map((m) => m[1] ?? "");
+  const lines = readFileSync("docs/environment.md", "utf8").split("\n");
+  const violations: Violation[] = [];
+  for (const name of names) {
+    const documented = lines.some((line) => hasWordToken(line, name) && /env-only/i.test(line));
+    if (!documented) {
+      violations.push({
+        doc: "docs/environment.md",
+        claim: name,
+        reason: "explicit env-only key (engine/config/fields.ts) not documented as env-only",
+      });
+    }
+  }
+  return violations;
+}
+
+function migrationDocViolations(): Violation[] {
+  if (!existsSync("docs/environment.md")) return [];
+  const text = readFileSync("docs/environment.md", "utf8");
+  const violations: Violation[] = [];
+  for (const needle of [
+    "prism config migrate",
+    "--acknowledge-breaking",
+    "prism config migrate --rollback",
+  ]) {
+    if (!text.includes(needle)) {
+      violations.push({
+        doc: "docs/environment.md",
+        claim: needle,
+        reason: "migration contract string missing (see Migrating an existing box)",
+      });
+    }
+  }
+  return violations;
+}
+
+// ─── Prism command tree ───────────────────────────────────────────────────────
+
+interface CommandTree {
+  /** Top-level command name -> its subcommand names (empty set = leaf). */
+  readonly subsByTop: Map<string, Set<string>>;
+}
+
+interface CliFile {
+  readonly path: string;
+  readonly text: string;
+}
+
+interface CommandDeclaration {
+  readonly index: number;
+  readonly variable: string;
+  readonly name: string;
+}
+
+interface CommandAlias {
+  readonly target: string;
+  readonly alias: string;
+}
+
+function cliFiles(): CliFile[] {
+  const out = execFileSync("git", ["ls-files", "-z", "cli"], { encoding: "utf8" });
+  return out
+    .split("\0")
+    .filter((f) => f.length > 0 && f.endsWith(".ts") && existsSync(f))
+    .map((path) => ({ path, text: readFileSync(path, "utf8") }));
+}
+
+/** Factory helpers (`function makeCmd(name, ...) { return new Command(name) }`). */
+function factoryFunctionNames(text: string): Set<string> {
+  const names = new Set<string>();
+  for (const match of text.matchAll(/function\s+(\w+)\s*\(\s*(\w+)/g)) {
+    const start = match.index ?? 0;
+    const param = match[2] ?? "";
+    if (text.slice(start, start + 2000).includes(`new Command(${param})`)) {
+      names.add(match[1] ?? "");
+    }
+  }
+  return names;
+}
+
+function factoryCommandDeclarations(text: string): CommandDeclaration[] {
+  // Factory-built commands: `const approveCommand = makeCmd("approve", ...)`
+  // where makeCmd returns `new Command(name)` — resolve the literal name.
+  const factories = factoryFunctionNames(text);
+  if (factories.size === 0) return [];
+  const declarations: CommandDeclaration[] = [];
+  const call = /(?:^|\n)\s*(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(\w+)\(\s*\n?\s*"([^"]+)"/g;
+  for (const match of text.matchAll(call)) {
+    if (!factories.has(match[2] ?? "")) continue;
+    declarations.push({ index: match.index ?? 0, variable: match[1] ?? "", name: match[3] ?? "" });
+  }
+  return declarations;
+}
+
+function commandDeclarations(text: string): CommandDeclaration[] {
+  const declarations: CommandDeclaration[] = [];
+  const decl = /(?:^|\n)\s*(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*new Command\(\s*"([^"]+)"/g;
+  for (const match of text.matchAll(decl)) {
+    declarations.push({ index: match.index ?? 0, variable: match[1] ?? "", name: match[2] ?? "" });
+  }
+  declarations.push(...factoryCommandDeclarations(text));
+  return declarations;
+}
+
+function declaredMap(declarations: readonly CommandDeclaration[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const declaration of declarations) map.set(declaration.variable, declaration.name);
+  return map;
+}
+
+function declaredNameBefore(
+  declarations: readonly CommandDeclaration[],
+  index: number,
+): string | null {
+  let name: string | null = null;
+  for (const declaration of declarations) {
+    if (declaration.index < index) name = declaration.name;
+  }
+  return name;
+}
+
+function subsOf(tree: CommandTree, top: string): Set<string> {
+  let subs = tree.subsByTop.get(top);
+  if (subs === undefined) {
+    subs = new Set<string>();
+    tree.subsByTop.set(top, subs);
+  }
+  return subs;
+}
+
+function addSubcommand(tree: CommandTree, parent: string, rawChild: string): void {
+  const child = rawChild.trim().split(/\s+/)[0] ?? "";
+  if (parent.length > 0 && child.length > 0) subsOf(tree, parent).add(child);
+}
+
+function resolveCommandVar(
+  variable: string,
+  declared: ReadonlyMap<string, string>,
+  imported: ReadonlyMap<string, string>,
+  globalVars: ReadonlyMap<string, string>,
+): string | undefined {
+  return declared.get(variable) ?? imported.get(variable) ?? globalVars.get(variable);
+}
+
+function globalCommandVars(files: readonly CliFile[]): Map<string, string> {
+  const vars = new Map<string, string>();
+  for (const file of files) {
+    for (const declaration of commandDeclarations(file.text)) {
+      if (!vars.has(declaration.variable)) vars.set(declaration.variable, declaration.name);
+    }
+  }
+  return vars;
+}
+
+function collectImportedNames(
+  imported: Map<string, string>,
+  declared: ReadonlyMap<string, string>,
+  listText: string,
+): void {
+  for (const part of listText.split(",")) {
+    const names = part.trim().split(/\s+as\s+/);
+    const original = names[0] ?? "";
+    const local = names.at(-1) ?? "";
+    const name = declared.get(original.trim());
+    if (name !== undefined && local.trim().length > 0) imported.set(local.trim(), name);
+  }
+}
+
+function importedCommandVars(files: readonly CliFile[]): Map<string, string> {
+  const imported = new Map<string, string>();
+  const index = files.find((f) => f.path === "cli/index.ts");
+  if (index === undefined) return imported;
+  const declaredByPath = new Map(
+    files.map((f) => [f.path, declaredMap(commandDeclarations(f.text))]),
+  );
+  const imports = /import\s*\{([^}]+)\}\s*from\s*"\.\/([\w-]+)\.js"/g;
+  for (const match of index.text.matchAll(imports)) {
+    const declared = declaredByPath.get(`cli/${match[2] ?? ""}.ts`);
+    if (declared !== undefined) collectImportedNames(imported, declared, match[1] ?? "");
+  }
+  return imported;
+}
+
+type VarMaps = ReadonlyMap<string, string>;
+
+function linkCommand(
+  tree: CommandTree,
+  receiver: string,
+  rawChild: string,
+  declared: VarMaps,
+  imported: VarMaps,
+  globalVars: VarMaps,
+): void {
+  // Command declarations may carry positional args (`"pool <address>"`);
+  // the command name is the first token.
+  const child = rawChild.trim().split(/\s+/)[0] ?? "";
+  if (child.length === 0) return;
+  if (receiver === "program") {
+    subsOf(tree, child);
+    return;
+  }
+  const parent = resolveCommandVar(receiver, declared, imported, globalVars);
+  if (parent !== undefined) addSubcommand(tree, parent, child);
+}
+
+function collectInlineAddCommands(
+  tree: CommandTree,
+  text: string,
+  declared: VarMaps,
+  imported: VarMaps,
+  globalVars: VarMaps,
+): void {
+  const pattern = /(\w+)\s*\.addCommand\(\s*new Command\(\s*"([^"]+)"/g;
+  for (const match of text.matchAll(pattern)) {
+    linkCommand(tree, match[1] ?? "", match[2] ?? "", declared, imported, globalVars);
+  }
+}
+
+function collectVarAddCommands(
+  tree: CommandTree,
+  text: string,
+  declared: VarMaps,
+  imported: VarMaps,
+  globalVars: VarMaps,
+): void {
+  const pattern = /(\w+)\s*\.addCommand\(\s*(\w+)\s*\)/g;
+  for (const match of text.matchAll(pattern)) {
+    const child = resolveCommandVar(match[2] ?? "", declared, imported, globalVars) ?? "";
+    linkCommand(tree, match[1] ?? "", child, declared, imported, globalVars);
+  }
+}
+
+function collectCommandCalls(
+  tree: CommandTree,
+  text: string,
+  declared: VarMaps,
+  imported: VarMaps,
+  globalVars: VarMaps,
+): void {
+  const pattern = /(\w+)\s*\.command\(\s*"([^"]+)"/g;
+  for (const match of text.matchAll(pattern)) {
+    linkCommand(tree, match[1] ?? "", match[2] ?? "", declared, imported, globalVars);
+  }
+}
+
+function hasExplicitReceiver(text: string, index: number): boolean {
+  return /(\w+)\s*$/.test(text.slice(0, index));
+}
+
+/**
+ * Chained `.addCommand(...)` calls with no receiver variable (the parent is
+ * the command declaration chain the call hangs off). The parent is the most
+ * recent named declaration before the call, which resolves both
+ * declaration-first files (wallet/subscription) and the config/telemetry
+ * shape where subcommand variables are declared before their parent.
+ */
+function collectChainedAddCommands(
+  tree: CommandTree,
+  text: string,
+  declared: VarMaps,
+  imported: VarMaps,
+  globalVars: VarMaps,
+): void {
+  const declarations = commandDeclarations(text);
+  const pattern = /\.addCommand\(\s*(?:new Command\(\s*"([^"]+)"\)|(\w+)\s*\))/g;
+  for (const match of text.matchAll(pattern)) {
+    const index = match.index ?? 0;
+    if (hasExplicitReceiver(text, index)) continue;
+    const parent = declaredNameBefore(declarations, index);
+    if (parent === null) continue;
+    const inline = match[1] ?? "";
+    const child =
+      inline.length > 0
+        ? inline
+        : (resolveCommandVar(match[2] ?? "", declared, imported, globalVars) ?? "");
+    addSubcommand(tree, parent, child);
+  }
+}
+
+function commandAliasesForFile(
+  text: string,
+  declared: VarMaps,
+  imported: VarMaps,
+  globalVars: VarMaps,
+): CommandAlias[] {
+  const aliases: CommandAlias[] = [];
+  const byVar = /(\w+)\s*\.alias\(\s*"([^"]+)"/g;
+  for (const match of text.matchAll(byVar)) {
+    const target = resolveCommandVar(match[1] ?? "", declared, imported, globalVars);
+    if (target !== undefined) aliases.push({ target, alias: match[2] ?? "" });
+  }
+  const declarations = commandDeclarations(text);
+  const chained = /\.alias\(\s*"([^"]+)"/g;
+  for (const match of text.matchAll(chained)) {
+    const index = match.index ?? 0;
+    if (hasExplicitReceiver(text, index)) continue;
+    const target = declaredNameBefore(declarations, index);
+    if (target !== null) aliases.push({ target, alias: match[1] ?? "" });
+  }
+  return aliases;
+}
+
+function parentOfSubcommand(tree: CommandTree, name: string): string | undefined {
+  for (const [top, subs] of tree.subsByTop) {
+    if (subs.has(name)) return top;
+  }
+  return undefined;
+}
+
+function applyCommandAliases(tree: CommandTree, aliases: readonly CommandAlias[]): void {
+  for (const { target, alias } of aliases) {
+    const direct = tree.subsByTop.get(target);
+    if (direct !== undefined) {
+      tree.subsByTop.set(alias, new Set(direct));
+      continue;
+    }
+    const parent = parentOfSubcommand(tree, target);
+    if (parent !== undefined) subsOf(tree, parent).add(alias);
+  }
+}
+
+/**
+ * The real `prism` command tree, collected statically from cli/*.ts:
+ * top-level names are what cli/index.ts adds to the root program (plus
+ * `register*Command(program)` helpers, whose `program` receiver is the
+ * root), and subcommands come from `addCommand` / `.command()` edges in
+ * each command file. Commander also provides a built-in `help` command.
+ */
+/**
+ * Lazy CLI registration (cli/index.ts): unselected command groups are
+ * registered as stubs built from StubSpec literals (`stubs: [{ name: "x",
+ * … }]`) via `program.addCommand(stubCommand(group, spec))`. The generic
+ * collectors above cannot see through the helper, so harvest the stub
+ * literals directly: each `name:` is a top-level command on the root
+ * program, each `alias:` its alias. Gated on the stubCommand registration
+ * being present so unrelated `stubs:` shapes are never harvested.
+ */
+function collectLazyStubCommands(tree: CommandTree, text: string): CommandAlias[] {
+  const aliases: CommandAlias[] = [];
+  if (!text.includes("addCommand(stubCommand(")) return aliases;
+  for (const block of text.matchAll(/stubs:\s*\[([\s\S]*?)\]\s*,/g)) {
+    const body = block[1] ?? "";
+    for (const obj of body.matchAll(/\{\s*name:\s*"([^"]+)"([^}]*)\}/g)) {
+      const name = obj[1] ?? "";
+      if (name.length === 0) continue;
+      subsOf(tree, name);
+      const alias = /alias:\s*"([^"]+)"/.exec(obj[2] ?? "");
+      if (alias !== null) aliases.push({ target: name, alias: alias[1] ?? "" });
+    }
+  }
+  return aliases;
+}
+
+function buildCommandTree(files: readonly CliFile[]): CommandTree {
+  const tree: CommandTree = { subsByTop: new Map() };
+  const imported = importedCommandVars(files);
+  const globalVars = globalCommandVars(files);
+  const aliases: CommandAlias[] = [];
+  for (const file of files) {
+    const declared = declaredMap(commandDeclarations(file.text));
+    collectInlineAddCommands(tree, file.text, declared, imported, globalVars);
+    collectVarAddCommands(tree, file.text, declared, imported, globalVars);
+    collectCommandCalls(tree, file.text, declared, imported, globalVars);
+    collectChainedAddCommands(tree, file.text, declared, imported, globalVars);
+    aliases.push(...commandAliasesForFile(file.text, declared, imported, globalVars));
+    aliases.push(...collectLazyStubCommands(tree, file.text));
+  }
+  applyCommandAliases(tree, aliases);
+  // Commander's built-in `help` command takes a command path: model every
+  // top-level name (collected before `help` itself is added) as its argument.
+  const helpSubs = subsOf(tree, "help");
+  for (const top of tree.subsByTop.keys()) {
+    if (top !== "help") helpSubs.add(top);
+  }
+  return tree;
+}
+
+function prismCommandTree(): CommandTree {
+  return buildCommandTree(cliFiles());
+}
+
+// ─── Prism command claims in docs ─────────────────────────────────────────────
+
+interface PrismClaim {
+  readonly command: string;
+  readonly next: string | undefined;
+  readonly fenced: boolean;
+}
+
+function cleanClaimToken(token: string): string {
+  return token.replace(/[,;:.)]+$/, "");
+}
+
+function prismClaimFromMatch(match: RegExpMatchArray, fenced: boolean): PrismClaim | null {
+  const command = cleanClaimToken(match[1] ?? "");
+  if (command.length === 0) return null;
+  const next = match[2];
+  return {
+    command,
+    next: next === undefined ? undefined : cleanClaimToken(next),
+    fenced,
+  };
+}
+
+function prismClaimsIn(text: string, fenced: boolean): PrismClaim[] {
+  const claims: PrismClaim[] = [];
+  const occurrence = /(?:^|[\s$&|;(:])prism\s+(\S+)(?:\s+(\S+))?/g;
+  for (const match of text.matchAll(occurrence)) {
+    const claim = prismClaimFromMatch(match, fenced);
+    if (claim !== null) claims.push(claim);
+  }
+  return claims;
+}
+
+/**
+ * Fence lines are only claims at shell command position: the start of a
+ * line (optionally after a `$` prompt) or right after a shell separator.
+ * The word "prism" inside fence content that is not a command at all
+ * (a YAML `name: prism`, a sentence in a quoted string) is not a claim.
+ */
+function prismClaimsInFenceLine(line: string): PrismClaim[] {
+  const claims: PrismClaim[] = [];
+  for (const segment of line.split(/&&|\|\||[;|]/)) {
+    const trimmed = segment.trim().replace(/^\$\s+/, "");
+    const match = /^prism\s+(\S+)(?:\s+(\S+))?/.exec(trimmed);
+    if (match === null) continue;
+    const claim = prismClaimFromMatch(match, true);
+    if (claim !== null) claims.push(claim);
+  }
+  return claims;
+}
+
+function fencedBlocks(text: string): string[] {
+  const blocks: string[] = [];
+  for (const match of text.matchAll(/```[^\n]*\n([\s\S]*?)```/g)) blocks.push(match[1] ?? "");
+  return blocks;
+}
+
+/** Tokens that cannot be judged: placeholders and shell syntax, not words. */
+function isSkippedClaimToken(token: string): boolean {
+  return /[<>$/"'`\\]/.test(token);
+}
+
+function isCommandWord(token: string): boolean {
+  return /^[a-z][a-z0-9_-]*$/.test(token);
+}
+
+function isPlaceholderToken(token: string): boolean {
+  return (
+    token.startsWith("[") ||
+    token.startsWith("{") ||
+    token.includes("|") ||
+    /^[A-Z][A-Z0-9_]*$/.test(token) ||
+    /x{3,}/i.test(token)
+  );
+}
+
+function enumerationAlternatives(token: string): string[] | null {
+  if (token.startsWith("{") && token.endsWith("}")) return token.slice(1, -1).split(",");
+  if (token.includes("|")) return token.split("|");
+  return null;
+}
+
+function alternativesAreValid(alternatives: readonly string[], subs: ReadonlySet<string>): boolean {
+  for (const raw of alternatives) {
+    const alt = cleanClaimToken(raw.trim());
+    if (alt.length === 0 || alt.startsWith("-") || isPlaceholderToken(alt)) continue;
+    if (!subs.has(alt)) return false;
+  }
+  return true;
+}
+
+function parentNextIsValid(subs: ReadonlySet<string>, next: string): boolean {
+  if (next.startsWith("-")) return true;
+  const alternatives = enumerationAlternatives(next);
+  if (alternatives !== null) return alternativesAreValid(alternatives, subs);
+  if (isPlaceholderToken(next)) return true;
+  if (!isCommandWord(next)) return true;
+  return subs.has(next);
+}
+
+function isKnownCommandWord(tree: CommandTree, token: string): boolean {
+  if (tree.subsByTop.has(token)) return true;
+  for (const subs of tree.subsByTop.values()) {
+    if (subs.has(token)) return true;
+  }
+  return false;
+}
+
+/**
+ * A leaf command takes flags and positional values, so in a fenced shell
+ * block a bareword after a leaf is normally its argument (`prism completion
+ * bash`); only a bareword that is itself a known command word looks like a
+ * misplaced subcommand. In an inline code span the stricter reading holds:
+ * the token after a leaf must be a flag or a placeholder.
+ */
+function leafNextIsValid(tree: CommandTree, claim: PrismClaim, next: string): boolean {
+  if (next.startsWith("-") || isPlaceholderToken(next)) return true;
+  if (!isCommandWord(next)) return true;
+  if (claim.fenced) return !isKnownCommandWord(tree, next);
+  return false;
+}
+
+function prismClaimViolation(doc: string, claim: PrismClaim, tree: CommandTree): Violation | null {
+  const subs = tree.subsByTop.get(claim.command);
+  if (subs === undefined) {
+    return { doc, claim: `prism ${claim.command}`, reason: "unknown prism command" };
+  }
+  if (claim.next === undefined || isSkippedClaimToken(claim.next)) return null;
+  const next = claim.next;
+  if (subs.size > 0) {
+    if (parentNextIsValid(subs, next)) return null;
+    return {
+      doc,
+      claim: `prism ${claim.command} ${next}`,
+      reason: `unknown subcommand for prism ${claim.command}`,
+    };
+  }
+  if (leafNextIsValid(tree, claim, next)) return null;
+  return {
+    doc,
+    claim: `prism ${claim.command} ${next}`,
+    reason: `prism ${claim.command} takes no subcommand`,
+  };
+}
+
+function addPrismClaimViolation(
+  doc: string,
+  claim: PrismClaim,
+  tree: CommandTree,
+  violations: Violation[],
+  seen: Set<string>,
+): void {
+  if (!isCommandWord(claim.command) || isSkippedClaimToken(claim.command)) return;
+  const violation = prismClaimViolation(doc, claim, tree);
+  if (violation === null) return;
+  const key = `${violation.doc}|${violation.claim}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  violations.push(violation);
+}
+
+function prismViolations(doc: string, text: string, tree: CommandTree): Violation[] {
+  const violations: Violation[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(CODE_TOKEN)) {
+    for (const claim of prismClaimsIn((match[1] ?? "").trim(), false)) {
+      addPrismClaimViolation(doc, claim, tree, violations, seen);
+    }
+  }
+  for (const block of fencedBlocks(text)) {
+    for (const line of block.split("\n")) {
+      for (const claim of prismClaimsInFenceLine(line)) {
+        addPrismClaimViolation(doc, claim, tree, violations, seen);
+      }
+    }
+  }
+  return violations;
+}
+
+function checkDocs(entries: DocEntry[]): Violation[] {
+  const source = repoText();
+  const tree = prismCommandTree();
+  return [
+    ...entries.flatMap((entry) => entryViolations(entry, source, tree)),
+    ...symlinkViolations(),
+    ...effectV3Violations(entries),
+    ...duplicateViolations(entries),
+    ...envExampleViolations(source),
+    ...envExampleValueViolations(),
+    ...profileViolations(),
+    ...configCompletenessViolations(),
+    ...envOnlyDocViolations(),
+    ...migrationDocViolations(),
+  ];
+}
+
+// ─── Report ─────────────────────────────────────────────────────────────────
+
+function main(): void {
+  const json = process.argv.includes("--json");
+  const quiet = process.argv.includes("--quiet");
+  const entries = inventory();
+  const violations = checkDocs(entries);
+  const totals = new Map<DocKind, { bytes: number; files: number }>();
+  for (const entry of entries) {
+    const current = totals.get(entry.kind) ?? { bytes: 0, files: 0 };
+    totals.set(entry.kind, { bytes: current.bytes + entry.bytes, files: current.files + 1 });
+  }
+
+  if (json) {
+    console.log(
+      JSON.stringify({ entries, totals: Object.fromEntries(totals), violations }, null, 2),
+    );
+  } else if (!quiet) {
+    console.log("agent-facing docs (bytes):");
+    for (const entry of [...entries].sort((a, b) => b.bytes - a.bytes)) {
+      console.log(`${String(entry.bytes).padStart(7)}  ${entry.kind.padEnd(18)}  ${entry.path}`);
+    }
+    console.log("\ntotals:");
+    for (const [kind, total] of [...totals].sort((a, b) => b[1].bytes - a[1].bytes)) {
+      console.log(`${String(total.bytes).padStart(7)}  ${kind} (${total.files} files)`);
+    }
+  }
+
+  if (violations.length > 0) {
+    console.error(`\n${violations.length} unsupported doc claim(s):`);
+    for (const v of violations) console.error(`  ${v.doc}: ${v.claim} — ${v.reason}`);
+    process.exit(1);
+  }
+  if (!quiet) console.log("\nOK: every checked doc claim is backed by the repo.");
+}
+
+main();
